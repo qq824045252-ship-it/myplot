@@ -7,16 +7,13 @@ use myplot_engine::{
     export_parquet_to_csv, load_or_init_presets, match_column_hint, run_external_plugin,
     write_derived_parquet,
 };
-use myplot_ingest::{IngestRegistry, merge_parquet_segments, read_parquet_column_names};
+use myplot_ingest::{IngestRegistry, read_parquet_column_names};
 use myplot_viewport::{
     ColumnLruCache, TablePage, ViewportState, compute_auto_range, compute_start_align_offset_ms,
     format_epoch_ms_hms,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-
-/// Column-overlap ratio required before a same-device segment is offered as "Append".
-pub const APPEND_OVERLAP_MIN_RATIO: f64 = 0.6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerMode {
@@ -139,32 +136,13 @@ pub struct LoadedSource {
     pub expanded: bool,
 }
 
-/// One existing source that could receive this file as an appended segment.
-#[derive(Debug, Clone)]
-pub struct AppendCandidate {
-    pub source_idx: usize,
-    pub source_id: SourceId,
-    /// Normalized-column overlap ratio against the previewed file (`0.0..=1.0`).
-    pub overlap_ratio: f64,
-    /// Whether the previewed file's sampled time span is disjoint from this source.
-    pub time_disjoint: bool,
-    /// `overlap >= APPEND_OVERLAP_MIN_RATIO && time_disjoint` — highlight + preselect Append.
-    pub recommended: bool,
-}
-
-/// State of the 50-row import preview dialog, including the Append-vs-Align decision.
+/// State of the 50-row import preview dialog.
 #[derive(Debug, Clone)]
 pub struct ImportPreviewState {
     pub preview: PreviewTable,
     pub selected_sheet: Option<String>,
     pub header_row: usize,
     pub time_col: usize,
-    /// How the confirmed file enters the project (new independent source, or spliced segment).
-    pub mode: ImportMode,
-    /// Every existing source ranked by column overlap (best first).
-    pub append_candidates: Vec<AppendCandidate>,
-    /// Sampled `(t_min_ms, t_max_ms)` parsed from the previewed rows.
-    pub append_sample_range_ms: Option<(i64, i64)>,
 }
 
 impl ImportPreviewState {
@@ -174,75 +152,7 @@ impl ImportPreviewState {
             header_row: preview.detected_header_row,
             time_col: preview.detected_time_col,
             preview,
-            mode: ImportMode::NewSource,
-            append_candidates: Vec::new(),
-            append_sample_range_ms: None,
         }
-    }
-
-    /// Header cells of the currently selected header row (time column excluded).
-    pub fn effective_headers(&self) -> Vec<String> {
-        let from_sample = self
-            .preview
-            .sample_rows
-            .get(self.header_row)
-            .map(|row| {
-                row.iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != self.time_col)
-                    .map(|(_, c)| c.trim().to_string())
-                    .filter(|c| !c.is_empty())
-                    .collect::<Vec<_>>()
-            });
-        match from_sample {
-            Some(h) if !h.is_empty() => h,
-            _ => self
-                .preview
-                .detected_headers
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != self.time_col)
-                .map(|(_, c)| c.trim().to_string())
-                .filter(|c| !c.is_empty())
-                .collect(),
-        }
-    }
-
-    /// Parse the time cells of the previewed rows to estimate the file's time span.
-    pub fn sampled_time_range(&self) -> Option<(i64, i64)> {
-        let fallback = chrono::Utc::now().date_naive();
-        let mut out: Option<(i64, i64)> = None;
-        for row in self.preview.sample_rows.iter().skip(self.header_row + 1) {
-            let Some(cell) = row.get(self.time_col) else {
-                continue;
-            };
-            let Some(ms) = myplot_ingest::time_parse::parse_timestamp_ms(cell, fallback) else {
-                continue;
-            };
-            out = Some(match out {
-                Some((lo, hi)) => (lo.min(ms), hi.max(ms)),
-                None => (ms, ms),
-            });
-        }
-        out
-    }
-
-    /// Best Append candidate (highest overlap first), if any source shares enough columns.
-    pub fn best_candidate(&self) -> Option<&AppendCandidate> {
-        self.append_candidates.first()
-    }
-
-    /// Candidate matching the currently selected Append target.
-    pub fn selected_candidate(&self) -> Option<&AppendCandidate> {
-        let target = self.mode.append_target()?;
-        self.append_candidates
-            .iter()
-            .find(|c| &c.source_id == target)
-    }
-
-    /// Whether at least one candidate is a recommended (high overlap + disjoint time) splice.
-    pub fn has_recommendation(&self) -> bool {
-        self.append_candidates.iter().any(|c| c.recommended)
     }
 }
 
@@ -719,7 +629,6 @@ impl WorkbenchState {
                 cleaning: cleaning_a,
                 visible_columns: vis_a,
                 unit_overrides: BTreeMap::new(),
-                appended_segments: Vec::new(),
             },
             SourceSessionEntry {
                 source_id: sid_b.clone(),
@@ -731,7 +640,6 @@ impl WorkbenchState {
                 cleaning: CleaningPipeline::default(),
                 visible_columns: vis_b,
                 unit_overrides: BTreeMap::new(),
-                appended_segments: Vec::new(),
             },
         ];
 
@@ -867,7 +775,6 @@ impl WorkbenchState {
         match self.registry.preview(path, sheet_name) {
             Ok(preview) => {
                 self.import_modal = Some(ImportPreviewState::new(preview));
-                self.refresh_import_append_candidate();
             }
             Err(e) => {
                 self.last_error = Some(format!("预检文件失败: {e}"));
@@ -875,100 +782,7 @@ impl WorkbenchState {
         }
     }
 
-    /// Recompute the “same-device segment” (Append) candidates for the open preview modal.
-    ///
-    /// A candidate must BOTH share most normalized column names with an existing source
-    /// **and** sample a time range that does not overlap that source — i.e. the same
-    /// instrument recorded a later/earlier slice. When both hold the Append option is
-    /// highlighted and preselected.
-    pub fn refresh_import_append_candidate(&mut self) {
-        let Some(modal) = self.import_modal.as_mut() else {
-            return;
-        };
-        let headers = modal.effective_headers();
-        let sample_range = modal.sampled_time_range();
-        modal.append_sample_range_ms = sample_range;
-
-        let new_keys: HashSet<String> = headers
-            .iter()
-            .map(|h| normalize_col_name(h))
-            .filter(|k| !k.is_empty())
-            .collect();
-
-        let new_key_list: Vec<String> = new_keys.iter().cloned().collect();
-        let mut candidates: Vec<AppendCandidate> = Vec::new();
-        if !new_key_list.is_empty() {
-            for (idx, (entry, loaded)) in self
-                .session
-                .sources
-                .iter()
-                .zip(self.loaded.iter())
-                .enumerate()
-            {
-                let target_keys: Vec<String> = loaded
-                    .meta
-                    .columns
-                    .iter()
-                    .map(|c| c.normalized_key.clone())
-                    .filter(|k| !k.is_empty())
-                    .collect();
-                if target_keys.is_empty() {
-                    continue;
-                }
-                let overlap_ratio = normalized_key_overlap_ratio(&new_key_list, &target_keys);
-                let time_disjoint = sample_range.is_some_and(|(lo, hi)| {
-                    time_windows_disjoint(lo, hi, loaded.meta.t_min_ms, loaded.meta.t_max_ms)
-                });
-                let recommended = overlap_ratio >= APPEND_OVERLAP_MIN_RATIO && time_disjoint;
-                candidates.push(AppendCandidate {
-                    source_idx: idx,
-                    source_id: entry.source_id.clone(),
-                    overlap_ratio,
-                    time_disjoint,
-                    recommended,
-                });
-            }
-        }
-        candidates.sort_by(|a, b| {
-            b.recommended
-                .cmp(&a.recommended)
-                .then(b.overlap_ratio.total_cmp(&a.overlap_ratio))
-        });
-        modal.append_candidates = candidates;
-
-        // Preselect Append onto the best recommended candidate; otherwise fall back to New source.
-        match modal.append_candidates.first() {
-            Some(c) if c.recommended => {
-                modal.mode = ImportMode::AppendToSource {
-                    target_source_id: c.source_id.clone(),
-                };
-            }
-            _ => {
-                if modal.mode.is_append() {
-                    modal.mode = ImportMode::NewSource;
-                }
-            }
-        }
-        // Drop an Append target that disappeared from the candidate set.
-        if let Some(target) = modal.mode.append_target().cloned() {
-            if !modal
-                .append_candidates
-                .iter()
-                .any(|c| c.source_id == target)
-            {
-                modal.mode = ImportMode::NewSource;
-            }
-        }
-    }
-
-    /// Select the import mode from the preview modal (NewSource vs Append-to-existing).
-    pub fn set_import_mode(&mut self, mode: ImportMode) {
-        if let Some(modal) = self.import_modal.as_mut() {
-            modal.mode = mode;
-        }
-    }
-
-    /// Confirm the import preview modal and stream into Parquet cache (or splice a segment).
+    /// Confirm the import preview modal: stream it in as its own independent source.
     pub fn confirm_import_modal(&mut self) -> Result<()> {
         let Some(modal) = self.import_modal.take() else {
             return Ok(());
@@ -981,155 +795,7 @@ impl WorkbenchState {
             delimiter: modal.preview.detected_delimiter,
             ..Default::default()
         };
-        match modal.mode {
-            ImportMode::AppendToSource { target_source_id } => {
-                self.append_segment_to_source(opts, &target_source_id)
-            }
-            ImportMode::NewSource => self.ingest_with_options(opts),
-        }
-    }
-
-    /// Append / splice a new same-device recording into an EXISTING source.
-    ///
-    /// The two raw Parquets are merged by `_t_ms` into one new raw Parquet, so the target
-    /// keeps ONE `Source`, ONE X axis, ONE column set and ONE `CleaningPipeline` — the time
-    /// gap between segments stays empty and `m4_downsample` breaks the polyline there.
-    pub fn append_segment_to_source(&mut self, opts: IngestOptions, target: &SourceId) -> Result<()> {
-        let Some(idx) = self
-            .session
-            .sources
-            .iter()
-            .position(|s| &s.source_id == target)
-        else {
-            anyhow::bail!("追加拼接的目标数据源已不存在");
-        };
-        if idx >= self.loaded.len() {
-            anyhow::bail!("追加拼接的目标数据源尚未加载");
-        }
-        // The built-in demo data cannot receive real segments.
-        if self.loaded[idx].meta.fingerprint.starts_with("demo_") {
-            if self
-                .loaded
-                .iter()
-                .all(|l| l.meta.fingerprint.starts_with("demo_"))
-            {
-                // Pure demo session: drop it and import the file as a normal source instead.
-                self.ingest_with_options(opts)?;
-                self.status_message =
-                    Some("内置演示数据不支持追加拼接，已将文件作为新数据源导入".into());
-                return Ok(());
-            }
-            anyhow::bail!("内置演示数据源不能追加拼接，请选择真实导入的数据源");
-        }
-
-        let outcome = self.registry.ingest_cached(&self.paths, &opts, None)?;
-        let new_meta = outcome.meta;
-        if new_meta.columns.is_empty() {
-            anyhow::bail!("追加文件 {} 没有可用的数值列", new_meta.display_name);
-        }
-        if self.loaded[idx].meta.fingerprint == new_meta.fingerprint {
-            anyhow::bail!(
-                "文件「{}」与目标数据源完全相同，无需追加拼接",
-                new_meta.display_name
-            );
-        }
-
-        let base_raw = self.loaded[idx].meta.raw_parquet_path.clone();
-        let old_active = self.loaded[idx].active_parquet.clone();
-        let new_raw = new_meta.raw_parquet_path.clone();
-        let merged_path = self.paths.raw_dir.join(format!(
-            "merged_{}_{}.parquet",
-            &target.0.replace("src_", ""),
-            &new_meta.fingerprint[..new_meta.fingerprint.len().min(16)]
-        ));
-
-        let merged = merge_parquet_segments(&merged_path, &[base_raw.clone(), new_raw.clone()])?;
-
-        // Free the superseded cache entries (old merged raw + old cleaned parquet).
-        self.cache.invalidate_file(&old_active);
-        self.cache.invalidate_file(&base_raw);
-        if base_raw != merged_path
-            && base_raw
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with("merged_"))
-            && base_raw != new_raw
-        {
-            // Previously produced splice file: no other source references it.
-            let _ = std::fs::remove_file(&base_raw);
-        }
-
-        let row_count = merged.row_count;
-        let merged_fingerprint = merged_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("merged")
-            .to_string();
-
-        // 1) Refresh the target raw metadata (same Source, extended timeline).
-        {
-            let loaded = &mut self.loaded[idx];
-            loaded.meta.row_count = row_count;
-            loaded.meta.t_min_ms = merged.t_min_ms;
-            loaded.meta.t_max_ms = merged.t_max_ms;
-            loaded.meta.median_dt_ms = merged.median_dt_ms.min(loaded.meta.median_dt_ms.max(1));
-            loaded.meta.raw_parquet_path = merged.parquet_path.clone();
-            loaded.meta.fingerprint = merged_fingerprint.clone();
-        }
-
-        // 2) Union the column metadata (appended file may carry extra channels).
-        let new_columns: Vec<ColumnMeta> = new_meta.columns.clone();
-        {
-            let entry_vis = &mut self.session.sources[idx].visible_columns;
-            let loaded = &mut self.loaded[idx];
-            for col in &new_columns {
-                if loaded.meta.columns.iter().any(|c| c.col_id == col.col_id) {
-                    continue;
-                }
-                let meta = col.clone();
-                let color = SERIES_COLORS[(entry_vis.len() + 3) % SERIES_COLORS.len()].to_string();
-                loaded.meta.columns.push(meta);
-                entry_vis.insert(
-                    col.col_id.clone(),
-                    SeriesDisplayConfig {
-                        visible: false,
-                        y_axis: YAxisSlot::Y1,
-                        color_hex: color,
-                        dashed: true,
-                    },
-                );
-            }
-        }
-
-        // 3) Record the appended segment for traceability (and UI badging).
-        let segments_added = {
-            let entry = &mut self.session.sources[idx];
-            entry.appended_segments.push(AppendedSegment {
-                display_name: new_meta.display_name.clone(),
-                raw_fingerprint: new_meta.fingerprint.clone(),
-                row_count: new_meta.row_count,
-                t_min_ms: new_meta.t_min_ms,
-                t_max_ms: new_meta.t_max_ms,
-            });
-            entry.segment_count()
-        };
-
-        // 4) Re-run the SAME cleaning pipeline over the spliced raw file.
-        self.reapply_cleaning(idx)?;
-
-        self.clean_target_source_idx = idx;
-        self.clean_target_cols.clear();
-        self.pending_close_source = None;
-        self.cached_table_page = None;
-        self.reset_viewport();
-        self.status_message = Some(format!(
-            "已将「{}」追加拼接到「{}」— 现为 {} 段 · {} 行 · 单条 X 轴",
-            new_meta.display_name,
-            self.session.sources[idx].display_name,
-            segments_added,
-            row_count
-        ));
-        Ok(())
+        self.ingest_with_options(opts)
     }
 
     /// Fast one-shot import using auto-detected header & time column.
@@ -1224,7 +890,6 @@ impl WorkbenchState {
             cleaning,
             visible_columns: vis,
             unit_overrides: BTreeMap::new(),
-            appended_segments: Vec::new(),
         });
         self.loaded.push(LoadedSource {
             meta: meta.clone(),
@@ -1238,11 +903,10 @@ impl WorkbenchState {
         self.pending_close_source = None;
         self.cached_table_page = None;
         self.status_message = Some(format!(
-            "已导入 {} ({} 行, {} 列{}) — 请在左侧勾选需要加载的参数",
+            "已导入 {} ({} 行, {} 列)",
             meta.display_name,
             meta.row_count,
             meta.columns.len(),
-            if outcome.cache_hit { " · 缓存秒开" } else { "" }
         ));
         self.sync_calc_defaults();
         self.reset_viewport();
@@ -1918,6 +1582,146 @@ impl WorkbenchState {
                 ));
             }
         }
+    }
+
+    /// 「首尾拼接」: lay every source end-to-end on ONE X axis.
+    ///
+    /// Cross-day or mis-clocked recordings are pulled into a single continuous strip: the
+    /// chronologically earliest source becomes the X1 baseline at offset 0 and each following
+    /// source starts right after its predecessor's end, separated by ~2% of the current
+    /// viewport width so the M4 gap between segments stays visible. Columns that share a
+    /// normalized name across sources then adopt the baseline source's colour and a solid
+    /// stroke, so the strip does not switch colour at the joints. Returns how many sources
+    /// were moved (0 = nothing to stitch).
+    pub fn stitch_sources_end_to_end(&mut self) -> usize {
+        let mut spans: Vec<(SourceId, i64, i64)> = self
+            .session
+            .sources
+            .iter()
+            .filter_map(|entry| {
+                let l = self
+                    .loaded
+                    .iter()
+                    .find(|l| l.meta.source_id == entry.source_id)?;
+                (l.meta.row_count > 0 && l.meta.t_max_ms > l.meta.t_min_ms).then(|| {
+                    (
+                        entry.source_id.clone(),
+                        l.meta.t_min_ms,
+                        l.meta.t_max_ms,
+                    )
+                })
+            })
+            .collect();
+        if spans.len() < 2 {
+            self.status_message = Some("首尾拼接需要至少 2 个已加载的数据源".into());
+            return 0;
+        }
+        spans.sort_by_key(|(_, t_min, _)| *t_min);
+
+        let anchor_id = spans[0].0.clone();
+        let anchor_end = spans[0].2;
+        let gap_ms = ((self.viewport.x_span_ms().max(1) as f64) * 0.02)
+            .round()
+            .max(1.0) as i64;
+
+        // The earliest recording anchors the axis: its own clock becomes offset 0 so the X1
+        // tick labels keep matching real timestamps.
+        if self.session.x1_baseline_source.as_ref() != Some(&anchor_id) {
+            self.set_x1_baseline_source(anchor_id.clone());
+        }
+        if self
+            .session
+            .x2_active_source
+            .as_ref()
+            .map(|sid| sid == &anchor_id || !spans.iter().any(|(s, _, _)| s == sid))
+            .unwrap_or(true)
+        {
+            self.set_x2_active_source(spans[1].0.clone());
+        }
+
+        let mut cursor_end = anchor_end;
+        let mut moved = 0usize;
+        for (sid, t_min, t_max) in spans.iter().skip(1) {
+            if let Some(entry) = self.session.sources.iter_mut().find(|s| &s.source_id == sid) {
+                entry.offset_ms = (cursor_end + gap_ms).saturating_sub(*t_min);
+                cursor_end = t_max.saturating_add(entry.offset_ms);
+                moved += 1;
+            }
+        }
+        if let Some(entry) = self
+            .session
+            .sources
+            .iter_mut()
+            .find(|s| s.source_id == anchor_id)
+        {
+            entry.offset_ms = 0;
+        }
+
+        self.refresh_stale_derived_flags();
+        // Span the whole stitched strip so it reads as one continuous run.
+        self.reset_viewport();
+        let recoloured = self.sync_matching_column_styles();
+        self.status_message = Some(if recoloured > 0 {
+            format!("已首尾拼接 {moved} 个源 · {recoloured} 个同名参数已同色")
+        } else {
+            format!("已首尾拼接 {moved} 个源")
+        });
+        moved
+    }
+
+    /// Give columns that share a normalized name across sources the baseline source's colour
+    /// and a SOLID stroke (`Density` / `Density (kg/m3)`), so series that continue across
+    /// sources keep one visual identity. Returns how many column configs were retuned.
+    pub fn sync_matching_column_styles(&mut self) -> usize {
+        let Some(x1_id) = self.session.x1_baseline_source.clone() else {
+            return 0;
+        };
+
+        // normalized_key -> (colour, dashed) taken from the baseline source's own columns.
+        let mut baseline_styles: BTreeMap<String, (String, bool)> = BTreeMap::new();
+        if let Some((base_entry, base_loaded)) = self
+            .session
+            .sources
+            .iter()
+            .zip(self.loaded.iter())
+            .find(|(e, _)| e.source_id == x1_id)
+        {
+            for col in &base_loaded.meta.columns {
+                if col.normalized_key.is_empty() {
+                    continue;
+                }
+                if let Some(cfg) = base_entry.visible_columns.get(&col.col_id) {
+                    baseline_styles
+                        .insert(col.normalized_key.clone(), (cfg.color_hex.clone(), false));
+                }
+            }
+        }
+        if baseline_styles.is_empty() {
+            return 0;
+        }
+
+        let mut retuned = 0usize;
+        for (entry, loaded) in self.session.sources.iter_mut().zip(self.loaded.iter()) {
+            if entry.source_id == x1_id {
+                continue;
+            }
+            for col in &loaded.meta.columns {
+                if col.normalized_key.is_empty() {
+                    continue;
+                }
+                let Some((color, dashed)) = baseline_styles.get(&col.normalized_key) else {
+                    continue;
+                };
+                if let Some(cfg) = entry.visible_columns.get_mut(&col.col_id) {
+                    if &cfg.color_hex != color || cfg.dashed != *dashed {
+                        cfg.color_hex = color.clone();
+                        cfg.dashed = *dashed;
+                        retuned += 1;
+                    }
+                }
+            }
+        }
+        retuned
     }
 
     pub fn restore_pre_drag_x2_offset(&mut self) {
@@ -2664,14 +2468,6 @@ impl WorkbenchState {
             .collect()
     }
 
-    pub fn total_enabled_cleaning_steps(&self) -> usize {
-        self.session
-            .sources
-            .iter()
-            .map(|s| s.cleaning.enabled_count())
-            .sum()
-    }
-
     pub fn reload_presets_and_plugins(&mut self) {
         if let Ok(p) = load_or_init_presets(&self.paths) {
             self.presets = p;
@@ -2838,45 +2634,6 @@ mod interaction_tests {
         WorkbenchState::initialize_with_paths(roots.paths(), &[])
     }
 
-    /// Requirement 1: appending a same-device recording must splice into ONE source
-    /// (one X axis, one column set, one cleaning pipeline) instead of creating source #2.
-    #[test]
-    fn append_splices_into_a_single_source_and_single_x_axis() {
-        let roots = TempRoots::new("append");
-        let mut st = fresh_state(&roots);
-
-        let shift1 = write_segment(&roots, "shift1.csv", T0_MS, 600, false, |i| i as f64);
-        st.ingest_with_options(ingest_opts(&shift1)).expect("import shift1");
-        assert_eq!(st.session.sources.len(), 1, "first import replaces the demo");
-        let target = st.session.sources[0].source_id.clone();
-        assert_eq!(st.session.sources[0].segment_count(), 1);
-
-        // Second shift starts 1800 s later: disjoint window, identical column set.
-        let shift2 = write_segment(&roots, "shift2.csv", T0_MS + 1_800_000, 600, false, |i| {
-            i as f64 + 10_000.0
-        });
-        st.append_segment_to_source(ingest_opts(&shift2), &target)
-            .expect("append shift2");
-
-        assert_eq!(st.session.sources.len(), 1, "append must not create a second source");
-        assert_eq!(st.loaded.len(), 1);
-        let entry = &st.session.sources[0];
-        assert_eq!(entry.segment_count(), 2);
-        assert_eq!(entry.appended_segments.len(), 1);
-        assert_eq!(entry.offset_ms, 0, "spliced segments share one X axis");
-        assert_eq!(entry.axis_role, myplot_contract::ids::XAxisRole::X1Baseline);
-        assert_eq!(st.session.x1_baseline_source, Some(target.clone()));
-        assert_eq!(st.session.x2_active_source, None);
-        // One X axis means the two shifts are CONCATENATED in time, not offset-shifted.
-        let t_max = st.loaded[0].meta.t_max_ms;
-        let t_min = st.loaded[0].meta.t_min_ms;
-        assert_eq!(t_min, T0_MS);
-        assert_eq!(t_max, T0_MS + 2_399_000);
-        assert_eq!(st.loaded[0].meta.row_count, 1200);
-        // The merged raw parquet keeps both segments' samples.
-        assert!(st.loaded[0].meta.raw_parquet_path.exists());
-    }
-
     /// Requirement 1: a genuinely different device keeps a second independent source.
     #[test]
     fn independent_source_keeps_its_own_offset_and_x2_slot() {
@@ -3038,7 +2795,6 @@ mod interaction_tests {
             Some(st.session.sources[0].source_id.clone())
         );
     }
-
     /// Requirement 2 (part 2): touching a source in the sidebar / clicking one of its curves
     /// must re-target the cleaning drawer, and switching sources must clear the column target.
     #[test]
@@ -3146,6 +2902,139 @@ mod interaction_tests {
             cfg.color_hex = "#FF0000".into();
         }
         assert_ne!(after_vp, st.scene_revision(), "colour must change the revision");
+    }
+
+    /// Requirement 1: 「首尾拼接」 must chain chronologically and leave a small visible gap,
+    /// so `Density`-style cross-day strips read as one continuous run on one X axis.
+    #[test]
+    fn stitch_lays_sources_end_to_end_with_a_visible_gap() {
+        let roots = TempRoots::new("stitch");
+        let mut st = fresh_state(&roots);
+
+        // Three recordings that share a device but not a clock window.
+        let a = write_segment(&roots, "a.csv", T0_MS, 100, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&a)).expect("import a");
+        let b = write_segment(&roots, "b.csv", T0_MS + 500_000, 100, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&b)).expect("import b");
+        let c = write_segment(&roots, "c.csv", T0_MS + 900_000, 100, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&c)).expect("import c");
+
+        let span_before = st.viewport.x_span_ms().max(1);
+        let expected_gap = ((span_before as f64) * 0.02).round().max(1.0) as i64;
+
+        let moved = st.stitch_sources_end_to_end();
+        assert_eq!(moved, 2, "two non-anchor sources must be repositioned");
+
+        // The earliest recording anchors the axis at offset 0 == its own raw clock.
+        let sid_a = st.session.sources[0].source_id.clone();
+        assert_eq!(st.session.x1_baseline_source.as_ref(), Some(&sid_a));
+        assert_eq!(st.session.sources[0].offset_ms, 0);
+
+        // Each plot-time span starts exactly `gap` after the previous one ends.
+        let spans: Vec<(i64, i64)> = st
+            .session
+            .sources
+            .iter()
+            .zip(st.loaded.iter())
+            .map(|(e, l)| (l.meta.t_min_ms + e.offset_ms, l.meta.t_max_ms + e.offset_ms))
+            .collect();
+        assert_eq!(spans[1].0, spans[0].1 + expected_gap, "b follows a with the gap");
+        assert_eq!(spans[2].0, spans[1].1 + expected_gap, "c follows b with the gap");
+
+        // The viewport now spans the whole stitched strip, so the joint is on screen.
+        let (lo, hi) = (spans[0].0, spans[2].1);
+        assert!(st.viewport.x_start_ms <= lo);
+        assert!(st.viewport.x_end_ms >= hi);
+
+        // Stitching a single source is a no-op, not a panic.
+        let solo = TempRoots::new("stitch-solo");
+        let mut solo_st = fresh_state(&solo);
+        let only = write_segment(&solo, "only.csv", T0_MS, 40, false, |i| i as f64);
+        solo_st
+            .ingest_with_options(ingest_opts(&only))
+            .expect("import only");
+        assert_eq!(solo_st.stitch_sources_end_to_end(), 0);
+    }
+
+    /// Requirement 1: the same normalized column across sources must adopt the baseline's
+    /// colour and a solid stroke, otherwise the stitched strip changes colour at the joint.
+    #[test]
+    fn stitch_unifies_colour_and_stroke_of_same_named_columns() {
+        let roots = TempRoots::new("stitch-style");
+        let mut st = fresh_state(&roots);
+
+        let a = write_segment(&roots, "a.csv", T0_MS, 60, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&a)).expect("import a");
+        let b = write_segment(&roots, "b.csv", T0_MS + 300_000, 60, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&b)).expect("import b");
+        // A third recording spells the same quantity differently: `Ramp (mA)` must still be
+        // recognised as the baseline's `Ramp` via its normalized key.
+        let alias = roots.dir.join("alias.csv");
+        let mut body = String::from("Time,Ramp (mA)\n");
+        for i in 0..60 {
+            body.push_str(&format!("{},{}\n", T0_MS + 600_000 + (i as i64) * 1000, i as f64));
+        }
+        std::fs::write(&alias, body).expect("write aliased csv");
+        st.ingest_with_options(ingest_opts(&alias))
+            .expect("import aliased header");
+
+        let (a_col, b_col) = (
+            st.session.sources[0]
+                .visible_columns
+                .keys()
+                .next()
+                .cloned()
+                .expect("a column"),
+            st.session.sources[1]
+                .visible_columns
+                .keys()
+                .next()
+                .cloned()
+                .expect("b column"),
+        );
+        assert_eq!(a_col, b_col, "the fixtures share one column name");
+        st.session.sources[0].visible_columns.get_mut(&a_col).unwrap().color_hex = "#123456".into();
+        {
+            let cfg = st.session.sources[1]
+                .visible_columns
+                .get_mut(&b_col)
+                .unwrap();
+            cfg.color_hex = "#ABCDEF".into();
+            cfg.dashed = true;
+        }
+
+        // The third source's differently-spelled column starts out "wrong" too.
+        let alias_col = st.session.sources[2]
+            .visible_columns
+            .keys()
+            .next()
+            .cloned()
+            .expect("alias column");
+        st.session.sources[2]
+            .visible_columns
+            .get_mut(&alias_col)
+            .unwrap()
+            .color_hex = "#00FF00".into();
+
+        let recoloured = st.sync_matching_column_styles();
+        assert_eq!(recoloured, 2, "both duplicated columns are retuned");
+        for idx in [1usize, 2] {
+            let col = st.session.sources[idx]
+                .visible_columns
+                .keys()
+                .next()
+                .cloned()
+                .expect("column");
+            let cfg = st.session.sources[idx]
+                .visible_columns
+                .get(&col)
+                .expect("column cfg");
+            assert_eq!(cfg.color_hex, "#123456", "source {idx} takes the baseline colour");
+            assert!(!cfg.dashed, "matching series are drawn solid");
+        }
+
+        // Already-matching styles are not touched again.
+        assert_eq!(st.sync_matching_column_styles(), 0);
     }
 
     fn window_ms(start: i64, end: i64) -> TimeWindow {

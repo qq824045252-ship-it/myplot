@@ -38,12 +38,6 @@ pub enum IpcCommand {
     ImportSource {
         options: IngestOptions,
     },
-    /// Append / splice one same-device recording into an existing source (one X axis, one
-    /// column set, one cleaning pipeline — segments are ordered by `_t_ms` and stay disjoint).
-    AppendSegment {
-        target_source_id: SourceId,
-        options: IngestOptions,
-    },
     SetOffset {
         source_id: SourceId,
         offset_ms: i64,

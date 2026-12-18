@@ -234,9 +234,10 @@ impl MyPlotWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Pointer interaction over the plot belongs to the canvas entity: forwarding it
-        // re-renders ONLY the canvas (cached Paths, no tree rebuild) while this workbench
-        // keeps handling the axis-gutter / X2-dock drags it owns.
+        // Sole forwarder for pointer motion. The canvas has no `on_mouse_move` of its own,
+        // so hover and every drag step reach it exactly once (it used to be called twice per
+        // event), it re-renders ONLY itself (cached Paths, no tree rebuild), and this
+        // workbench keeps handling the axis-gutter / X2-dock drags it owns.
         let plot_bounds = self.canvas.read(cx).plot_bounds();
         let pw: f32 = plot_bounds.size.width.into();
         let ph: f32 = plot_bounds.size.height.into();
@@ -315,7 +316,9 @@ impl MyPlotWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The canvas owns plot drags; the workbench owns gutter / dock drags.
+        // The canvas owns plot drags; the workbench owns gutter / dock drags. Releases are
+        // handled HERE only (and, for the middle button, wherever the pointer happens to be),
+        // so a drag that leaves the plot can never stay glued.
         match ev.button {
             MouseButton::Left => {
                 self.canvas
@@ -329,9 +332,10 @@ impl MyPlotWorkbench {
         self.drag = None;
     }
 
-    /// Middle-button press anywhere over the plot forwards to the canvas, which forces an
-    /// X + Y1 + Y2 pan regardless of tool mode / curve selection (works over legend pills,
-    /// the hint card and the box-selection bar too).
+    /// Sole middle-button entry point: the canvas binds no `MouseButton::Middle` handler, so
+    /// a press over the plot starts exactly one forced `X + Y1 + Y2` pan regardless of tool
+    /// mode / curve selection (works over legend pills, the hint card and the box-selection
+    /// bar too). `on_mouse_up(MouseButton::Middle)` ends it wherever the release lands.
     fn handle_root_middle_down(
         &mut self,
         ev: &MouseDownEvent,
@@ -409,7 +413,7 @@ impl Render for MyPlotWorkbench {
             drawer_mode,
             calc_tab,
             x2_locked,
-            clean_count,
+            drawer_open,
             source_count,
             project_name,
             ipc_connected,
@@ -431,10 +435,14 @@ impl Render for MyPlotWorkbench {
             }
             let (sel_lbl, sel_y) = match &st.selected_curve {
                 Some(sc) => (
-                    format!("{} [{}]", st.label_for_key(Some(&sc.key)), sc.y_axis.label()),
+                    Some(format!(
+                        "{} [{}]",
+                        st.label_for_key(Some(&sc.key)),
+                        sc.y_axis.label()
+                    )),
                     Some(sc.y_axis),
                 ),
-                None => ("未单选（全部轴联动）".into(), None),
+                None => (None, None),
             };
             (
                 st.sidebar_collapsed,
@@ -444,7 +452,7 @@ impl Render for MyPlotWorkbench {
                 st.drawer_mode,
                 st.calc_tab,
                 st.session.x2_locked,
-                st.total_enabled_cleaning_steps(),
+                st.drawer_mode.is_some(),
                 st.session.sources.len(),
                 st.session.project_name.clone(),
                 st.ipc_connected,
@@ -480,16 +488,15 @@ impl Render for MyPlotWorkbench {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_root_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_global_mouse_up))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_root_middle_down))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_global_mouse_up))
             .child(self.render_top_toolbar(
                 p,
                 view_mode,
                 tool_mode,
                 wheel_mode,
-                drawer_mode,
-                clean_count,
+                drawer_open,
                 source_count,
                 &project_name,
-                ipc_connected,
                 cx,
             ))
             .child(
@@ -529,10 +536,10 @@ impl Render for MyPlotWorkbench {
                             .child(self.render_status_bar(
                                 p,
                                 &viewport,
-                                &selected_label,
-                                tool_mode,
+                                selected_label.as_deref(),
                                 resident_mb,
                                 &timings,
+                                ipc_connected,
                                 status_toast.as_deref(),
                                 last_error.as_deref(),
                             )),
@@ -555,11 +562,9 @@ impl MyPlotWorkbench {
         view_mode: WorkspaceViewMode,
         tool_mode: PlotToolMode,
         wheel_mode: WheelZoomMode,
-        drawer_mode: Option<DrawerMode>,
-        clean_count: usize,
+        drawer_open: bool,
         source_count: usize,
         project_name: &str,
-        ipc_connected: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -616,7 +621,7 @@ impl MyPlotWorkbench {
                             .child(
                                 div()
                                     .text_color(p.on_surface_muted)
-                                    .child(format!("{source_count} 源 · {project_name}")),
+                                    .child(format!("{source_count} 个数据源 · {project_name}")),
                             )
                             .child(
                                 div()
@@ -698,10 +703,7 @@ impl MyPlotWorkbench {
                                 cx.listener(|this, _, _, cx| {
                                     let mut st = this.state.lock().unwrap();
                                     st.tool_mode = PlotToolMode::Pan;
-                                    st.status_message = Some(
-                                        "拖动平移模式：点选曲线可单独缩放其 Y 轴；直接滚轮/拖拽坐标轴槽可单独调节 X / Y1 / Y2"
-                                            .into(),
-                                    );
+                                    st.status_message = Some("平移模式".into());
                                     cx.notify();
                                 }),
                             ))
@@ -713,10 +715,7 @@ impl MyPlotWorkbench {
                                 cx.listener(|this, _, _, cx| {
                                     let mut st = this.state.lock().unwrap();
                                     st.tool_mode = PlotToolMode::BoxSelect;
-                                    st.status_message = Some(
-                                        "框选工作区间模式：在画布横向拖拽划定计算时间段（仅对该时间段执行分析）"
-                                            .into(),
-                                    );
+                                    st.status_message = Some("框选模式".into());
                                     cx.notify();
                                 }),
                             )),
@@ -792,71 +791,39 @@ impl MyPlotWorkbench {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .id("btn-open-clean")
+                            .id("btn-drawer")
+                            .w(px(28.0))
                             .h(px(28.0))
-                            .px(px(10.0))
                             .rounded(px(6.0))
-                            .bg(if drawer_mode == Some(DrawerMode::Clean) {
-                                p.emerald_soft
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if drawer_open {
+                                p.primary_soft
                             } else {
                                 p.surface_elevated
                             })
                             .border_1()
-                            .border_color(if drawer_mode == Some(DrawerMode::Clean) {
-                                p.emerald
+                            .border_color(if drawer_open { p.primary } else { p.border })
+                            .text_color(if drawer_open {
+                                p.on_primary_soft
                             } else {
-                                p.border
+                                p.on_surface_muted
                             })
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .cursor_pointer()
+                            .hover(|s| s.border_color(p.border_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut st = this.state.lock().unwrap();
-                                st.drawer_mode = if st.drawer_mode == Some(DrawerMode::Clean) {
-                                    None
-                                } else {
-                                    Some(DrawerMode::Clean)
+                                // Both 数据清洗 and 分析计算 live in this drawer; the header
+                                // switch chooses which one is shown.
+                                st.drawer_mode = match st.drawer_mode {
+                                    Some(_) => None,
+                                    None => Some(DrawerMode::Clean),
                                 };
                                 st.open_dropdown = None;
                                 cx.notify();
                             }))
-                            .child(div().text_color(p.emerald).child("✦"))
-                            .child(div().text_color(p.on_surface).child("数据清洗"))
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.emerald_soft)
-                                    .text_color(p.on_emerald_soft)
-                                    .child(format!("{clean_count}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("btn-open-calc")
-                            .h(px(28.0))
-                            .px(px(12.0))
-                            .rounded(px(6.0))
-                            .bg(p.primary)
-                            .text_color(p.on_primary)
-                            .font_semibold()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut st = this.state.lock().unwrap();
-                                st.drawer_mode = if st.drawer_mode == Some(DrawerMode::Calc) {
-                                    None
-                                } else {
-                                    Some(DrawerMode::Calc)
-                                };
-                                st.open_dropdown = None;
-                                cx.notify();
-                            }))
-                            .child("ƒx 分析计算"),
+                            .child("✦"),
                     )
                     .child(
                         div()
@@ -884,12 +851,15 @@ impl MyPlotWorkbench {
                             .w(px(28.0))
                             .h(px(28.0))
                             .rounded(px(6.0))
+                            .bg(p.surface_elevated)
+                            .border_1()
+                            .border_color(p.border)
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .text_color(p.on_surface_muted)
-                            .hover(|s| s.bg(p.surface_elevated).text_color(p.on_surface))
+                            .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut st = this.state.lock().unwrap();
                                 st.session.theme = match st.session.theme {
@@ -900,21 +870,6 @@ impl MyPlotWorkbench {
                             }))
                             .child("◐"),
                     )
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
-                                if ipc_connected {
-                                    p.emerald
-                                } else {
-                                    p.on_surface_subtle
-                                },
-                            )),
-                    ),
             )
     }
 
@@ -1615,49 +1570,45 @@ impl MyPlotWorkbench {
                             .into_any_element()
                     }),
             )
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .p(px(8.0))
-                    .bg(p.surface_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_color(p.on_surface_muted)
-                                    .font_medium()
-                                    .child("▤ 分析与派生图层"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(p.on_surface_subtle)
-                                    .child(format!("{derived_count}")),
-                            ),
-                    )
-                    .child(if derived_rows.is_empty() {
-                        div()
-                            .px(px(6.0))
-                            .py(px(6.0))
-                            .text_color(p.on_surface_subtle)
-                            .child("运行分析计算后自动叠加派生图层")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .children(derived_rows)
-                            .into_any_element()
-                    }),
-            )
+            // The derived-layer block appears only when a calc/analysis run actually produced
+            // layers; an empty placeholder here is pure noise.
+            .when(!derived_rows.is_empty(), |el| {
+                el.child(
+                    div()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .p(px(8.0))
+                        .bg(p.surface_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_color(p.on_surface_muted)
+                                        .font_medium()
+                                        .child("▤ 分析与派生图层"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(p.on_surface_subtle)
+                                        .child(format!("{derived_count}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .children(derived_rows),
+                        ),
+                )
+            })
     }
 
     fn render_hero_plot_stage(
@@ -1954,7 +1905,7 @@ impl MyPlotWorkbench {
                                                 .border_1()
                                                 .border_color(p.border_strong)
                                                 .text_color(p.on_surface_muted)
-                                                .child("按需加载模式：请在左侧参数列表勾选要显示的列（未勾选列不占内存）"),
+                                                .child("在左侧勾选参数以显示曲线"),
                                         ),
                                 )
                             })
@@ -1964,7 +1915,7 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .id("y2-axis-gutter")
-                            .w(px(66.0))
+                            .w(px(78.0))
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
@@ -2003,6 +1954,12 @@ impl MyPlotWorkbench {
                                             .id("btn-y2-cfg")
                                             .px(px(6.0))
                                             .py(px(2.0))
+                                            .min_w(px(58.0))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .rounded(px(4.0))
                                             .bg(p.amber_soft)
                                             .border_1()
@@ -2072,7 +2029,8 @@ impl MyPlotWorkbench {
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .px(px(66.0))
+                    .pl(px(66.0))
+                    .pr(px(78.0))
                     .relative()
                     .cursor_ew_resize()
                     .on_mouse_down(
@@ -2558,18 +2516,12 @@ impl MyPlotWorkbench {
         open_dd: Option<OpenDropdown>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sources: Vec<(SourceId, String, String)> = {
+        let sources: Vec<(SourceId, String)> = {
             let st = self.state.lock().unwrap();
             st.session
                 .sources
                 .iter()
-                .map(|s| {
-                    (
-                        s.source_id.clone(),
-                        s.display_name.clone(),
-                        s.segment_badge(),
-                    )
-                })
+                .map(|s| (s.source_id.clone(), s.display_name.clone()))
                 .collect()
         };
         let multi_source = sources.len() >= 2;
@@ -2580,8 +2532,8 @@ impl MyPlotWorkbench {
             let x2_id = st.session.x2_active_source.clone();
 
             let name_of = |sid: Option<&SourceId>| -> String {
-                sid.and_then(|id| sources.iter().find(|(s, _, _)| s == id))
-                    .map(|(_, n, badge)| format!("{n}{badge}"))
+                sid.and_then(|id| sources.iter().find(|(s, _)| s == id))
+                    .map(|(_, n)| n.clone())
                     .unwrap_or_else(|| "无基准源".into())
             };
             let x1_label = name_of(x1_id.as_ref());
@@ -2637,9 +2589,9 @@ impl MyPlotWorkbench {
         // Source capsules of every NON-baseline source (one click switches the active X2 track).
         let pills: Vec<_> = sources
             .iter()
-            .filter(|(sid, _, _)| Some(sid) != x1_id.as_ref())
+            .filter(|(sid, _)| Some(sid) != x1_id.as_ref())
             .enumerate()
-            .map(|(i, (sid, name, badge))| {
+            .map(|(i, (sid, name))| {
                 let sid_c = sid.clone();
                 let active = x2_id.as_ref() == Some(sid);
                 let offset_of_source = {
@@ -2672,7 +2624,7 @@ impl MyPlotWorkbench {
                             .set_x2_active_source(sid_c.clone());
                         cx.notify();
                     }))
-                    .child(format!("{name}{badge} · {off_text}"))
+                    .child(format!("{name} · {off_text}"))
             })
             .collect();
 
@@ -2708,7 +2660,7 @@ impl MyPlotWorkbench {
                                 .text_color(p.on_surface_muted)
                                 .child("选择 X1 基准源:"),
                         )
-                        .children(sources.iter().enumerate().map(|(i, (sid, name, badge))| {
+                        .children(sources.iter().enumerate().map(|(i, (sid, name))| {
                             let sid_c = sid.clone();
                             let sel = x1_id.as_ref() == Some(sid);
                             let oid = SharedString::from(format!("dock-src-opt-{i}"));
@@ -2726,7 +2678,7 @@ impl MyPlotWorkbench {
                                     st.open_dropdown = None;
                                     cx.notify();
                                 }))
-                                .child(format!("{name}{badge}"))
+                                .child(name.clone())
                         })),
                 )
             })
@@ -2747,7 +2699,7 @@ impl MyPlotWorkbench {
                         .child(
                             div()
                                 .text_color(p.on_amber_soft)
-                                .child("⚠ X2 偏移已变动，依赖它的派生图层已保留为灰色旧快照"),
+                                .child("⚠ X2 偏移已变动，派生曲线可能已失效"),
                         )
                         .child(
                             div()
@@ -3047,6 +2999,18 @@ impl MyPlotWorkbench {
                                             }),
                                         ))
                                         .child(compact_step_btn(
+                                            "btn-stitch",
+                                            "首尾拼接",
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state
+                                                    .lock()
+                                                    .unwrap()
+                                                    .stitch_sources_end_to_end();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(compact_step_btn(
                                             "btn-off-m1s",
                                             "−1s",
                                             p,
@@ -3133,29 +3097,22 @@ impl MyPlotWorkbench {
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Bottom status bar: only concrete state, no permanent hints or dev-only metrics.
     fn render_status_bar(
         &self,
         p: Palette,
         viewport: &myplot_viewport::ViewportState,
-        selected_label: &str,
-        tool_mode: PlotToolMode,
+        selected_label: Option<&str>,
         resident_mb: f64,
         timings: &PlotTimings,
+        ipc_connected: bool,
         status_toast: Option<&str>,
         last_error: Option<&str>,
     ) -> impl IntoElement {
-        let right_hint = if let Some(err) = last_error {
-            format!("错误: {err}")
-        } else if let Some(msg) = status_toast {
-            msg.to_string()
+        let right: Option<(String, bool)> = if let Some(err) = last_error {
+            Some((format!("错误: {err}"), true))
         } else {
-            match tool_mode {
-                PlotToolMode::Pan => {
-                    "点选曲线单轴缩放 · 直接滚轮/拖左Y1/右Y2/底X轴可独立缩放".to_string()
-                }
-                PlotToolMode::BoxSelect => "横向拖拽框选分析工作区间".to_string(),
-            }
+            status_toast.map(|m| (m.to_string(), false))
         };
 
         div()
@@ -3167,57 +3124,84 @@ impl MyPlotWorkbench {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .text_color(p.on_surface_muted)
             .flex_shrink_0()
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
+                    .whitespace_nowrap()
                     .child(format!(
                         "X1: {} — {}",
                         format_epoch_ms_hms(viewport.x_start_ms),
                         format_epoch_ms_hms(viewport.x_end_ms)
                     ))
+                    .when_some(selected_label, |el, lbl| {
+                        el.child(div().text_color(p.on_surface_subtle).child("|"))
+                            .child(
+                                div()
+                                    .max_w(px(320.0))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.on_surface)
+                                    .child(format!("已选: {lbl}")),
+                            )
+                    })
                     .child(div().text_color(p.on_surface_subtle).child("|"))
                     .child(
                         div()
-                            .text_color(p.on_surface)
-                            .child(format!("已选: {selected_label}")),
-                    )
-                    .child(div().text_color(p.on_surface_subtle).child("|"))
-                    .child(
-                        div()
-                            .text_color(p.on_emerald_soft)
-                            .child(format!("16G 预算 · 常驻 {resident_mb:.1} MB")),
+                            .text_color(p.on_surface_subtle)
+                            .child(format!("{resident_mb:.0} MB")),
                     ),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_color(if last_error.is_some() {
-                                p.on_rose_soft
-                            } else {
-                                p.on_surface_muted
-                            })
-                            .child(right_hint),
-                    )
-                    .child(div().text_color(p.on_surface_subtle).child("|"))
-                    .child(
-                        div()
-                            .text_color(p.on_surface)
-                            // Real per-stage costs measured by the canvas paint pass.
-                            .child(format!(
-                                "M4 {:.2} · Path {:.2} · Paint {:.2} ms",
-                                timings.m4(),
-                                timings.path(),
-                                timings.paint()
-                            )),
-                    ),
+                    // Per-stage timings stay available, but only in debug builds.
+                    .when(cfg!(debug_assertions), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(p.on_surface_subtle)
+                                .child(format!(
+                                    "M4 {:.2} · Path {:.2} · Paint {:.2} ms",
+                                    timings.m4(),
+                                    timings.path(),
+                                    timings.paint()
+                                )),
+                        )
+                    })
+                    .when(!ipc_connected, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(p.on_surface_subtle)
+                                .child("IPC 未连接"),
+                        )
+                    })
+                    .when_some(right, |el, (msg, is_err)| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if is_err {
+                                    p.on_rose_soft
+                                } else {
+                                    p.on_surface_muted
+                                })
+                                .child(msg),
+                        )
+                    }),
             )
     }
 
@@ -3354,7 +3338,7 @@ impl MyPlotWorkbench {
                         .child(
                             div()
                                 .text_color(p.on_surface_muted)
-                                .child(format!("虚拟化分页: 第 {start}..{end} 行 / 共 {total} 行")),
+                                .child(format!("第 {start}–{end} 行 / 共 {total} 行")),
                         )
                         .child(
                             div()
@@ -3466,24 +3450,12 @@ impl MyPlotWorkbench {
     }
 
     fn render_import_preview_modal(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (modal, sources) = {
+        let modal = {
             let st = self.state.lock().unwrap();
             let Some(modal) = st.import_modal.clone() else {
                 return div().into_any_element();
             };
-            let sources: Vec<(SourceId, String, String)> = st
-                .session
-                .sources
-                .iter()
-                .map(|s| {
-                    (
-                        s.source_id.clone(),
-                        s.display_name.clone(),
-                        s.segment_badge(),
-                    )
-                })
-                .collect();
-            (modal, sources)
+            modal
         };
 
         let fname = modal
@@ -3493,83 +3465,6 @@ impl MyPlotWorkbench {
             .and_then(|s| s.to_str())
             .unwrap_or("file")
             .to_string();
-
-        // ---- Import mode decision (Append vs independent Align source) ----
-        let append_active = modal.mode.is_append();
-        let append_target = modal.mode.append_target().cloned();
-        let recommended = modal.has_recommendation();
-        let best_candidate = modal.best_candidate().cloned();
-        let append_click_target = best_candidate
-            .as_ref()
-            .map(|c| c.source_id.clone())
-            .or_else(|| sources.first().map(|(sid, _, _)| sid.clone()));
-        let append_detail = modal
-            .selected_candidate()
-            .or_else(|| modal.best_candidate())
-            .map(|c| {
-                (
-                    c.overlap_ratio,
-                    c.time_disjoint,
-                    c.recommended,
-                    c.source_idx,
-                )
-            });
-        let sample_range_text = modal
-            .append_sample_range_ms
-            .map(|(lo, hi)| format!("预检采样区间 {} → {}", format_epoch_ms_hms(lo), format_epoch_ms_hms(hi)));
-        let target_name = append_target
-            .as_ref()
-            .and_then(|sid| sources.iter().find(|(s, _, _)| s == sid))
-            .map(|(_, n, badge)| format!("{n}{badge}"))
-            .unwrap_or_else(|| "已有数据源".to_string());
-        let target_label = target_name.clone();
-
-        let target_pills: Vec<_> = sources
-            .iter()
-            .enumerate()
-            .map(|(i, (sid, name, badge))| {
-                let cand = modal.append_candidates.iter().find(|c| &c.source_id == sid);
-                let ratio_text = cand
-                    .map(|c| format!("{:.0}%", c.overlap_ratio * 100.0))
-                    .unwrap_or_else(|| "—".to_string());
-                let rec = cand.is_some_and(|c| c.recommended);
-                let active = append_target.as_ref() == Some(sid);
-                let sid_c = sid.clone();
-                let pid = SharedString::from(format!("imp-append-target-{i}"));
-                div()
-                    .id(pid)
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(if active { p.amber_soft } else { p.canvas })
-                    .border_1()
-                    .border_color(if active {
-                        p.amber
-                    } else if rec {
-                        with_alpha(p.amber, 0.65)
-                    } else {
-                        p.border
-                    })
-                    .text_color(if active {
-                        p.on_amber_soft
-                    } else {
-                        p.on_surface_muted
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.lock().unwrap().set_import_mode(
-                            ImportMode::AppendToSource {
-                                target_source_id: sid_c.clone(),
-                            },
-                        );
-                        cx.notify();
-                    }))
-                    .child(format!(
-                        "{name}{badge} · 列名 {ratio_text}{}",
-                        if rec { " ★" } else { "" }
-                    ))
-            })
-            .collect();
 
         let sheet_pills: Vec<_> = modal
             .preview
@@ -3652,8 +3547,6 @@ impl MyPlotWorkbench {
             })
             .collect();
 
-        let confirm_click_target = append_click_target.clone();
-
         div()
             .absolute()
             .inset_0()
@@ -3682,7 +3575,7 @@ impl MyPlotWorkbench {
                                 div()
                                     .font_semibold()
                                     .text_color(p.on_surface)
-                                    .child(format!("前 50 行流式预检 · {fname}")),
+                                    .child(format!("导入预览 · {fname}")),
                             )
                             .child(
                                 div()
@@ -3729,10 +3622,6 @@ impl MyPlotWorkbench {
                                             {
                                                 m.header_row = m.header_row.saturating_sub(1);
                                             }
-                                            this.state
-                                                .lock()
-                                                .unwrap()
-                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     ))
@@ -3746,10 +3635,6 @@ impl MyPlotWorkbench {
                                             {
                                                 m.header_row = (m.header_row + 1).min(48);
                                             }
-                                            this.state
-                                                .lock()
-                                                .unwrap()
-                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     )),
@@ -3770,10 +3655,6 @@ impl MyPlotWorkbench {
                                             {
                                                 m.time_col = m.time_col.saturating_sub(1);
                                             }
-                                            this.state
-                                                .lock()
-                                                .unwrap()
-                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     ))
@@ -3787,211 +3668,10 @@ impl MyPlotWorkbench {
                                             {
                                                 m.time_col += 1;
                                             }
-                                            this.state
-                                                .lock()
-                                                .unwrap()
-                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     )),
                             ),
-                    )
-                    // ==== Import mode: new independent Source vs Append (same-device segments) ====
-                    .child(
-                        div()
-                            .rounded(px(6.0))
-                            .bg(p.surface_elevated)
-                            .border_1()
-                            .border_color(p.border)
-                            .p(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .text_color(p.on_surface)
-                                    .child("导入方式（决定时间轴结构）"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("imp-mode-new")
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p(px(8.0))
-                                            .rounded(px(5.0))
-                                            .bg(if append_active {
-                                                p.canvas
-                                            } else {
-                                                p.primary_soft
-                                            })
-                                            .border_1()
-                                            .border_color(if append_active {
-                                                p.border
-                                            } else {
-                                                p.primary
-                                            })
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state
-                                                    .lock()
-                                                    .unwrap()
-                                                    .set_import_mode(ImportMode::NewSource);
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_color(if append_active {
-                                                        p.on_surface
-                                                    } else {
-                                                        p.on_primary_soft
-                                                    })
-                                                    .child("① 作为新数据源导入"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(p.on_surface_muted)
-                                                    .child("独立时间轴 · 可与其它源对比 / 对齐（X1 + X2）"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("imp-mode-append")
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p(px(8.0))
-                                            .rounded(px(5.0))
-                                            .bg(if append_active {
-                                                p.amber_soft
-                                            } else if recommended {
-                                                with_alpha(p.amber, 0.10)
-                                            } else {
-                                                p.canvas
-                                            })
-                                            .border_1()
-                                            .border_color(if append_active {
-                                                p.amber
-                                            } else if recommended {
-                                                with_alpha(p.amber, 0.7)
-                                            } else {
-                                                p.border
-                                            })
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .when(recommended, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(3.0))
-                                                        .bg(p.amber)
-                                                        .text_color(p.on_amber)
-                                                        .font_semibold()
-                                                        .child("★ 推荐 · 检测到同设备分段"),
-                                                )
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(sid) = confirm_click_target.clone() {
-                                                    this.state.lock().unwrap().set_import_mode(
-                                                        ImportMode::AppendToSource {
-                                                            target_source_id: sid,
-                                                        },
-                                                    );
-                                                } else {
-                                                    this.state.lock().unwrap().last_error = Some(
-                                                        "追加拼接需要先导入至少 1 个数据源".into(),
-                                                    );
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_color(if append_active {
-                                                        p.on_amber_soft
-                                                    } else {
-                                                        p.on_surface
-                                                    })
-                                                    .child("② 追加拼接到已有数据源（同设备分段）"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(p.on_surface_muted)
-                                                    .child("共用同一条 X 轴 / 同一套列名与清洗流程 · 段间自然留白断线"),
-                                            ),
-                                    ),
-                            )
-                            .when_some(append_detail, |el, (ratio, disjoint, rec, _idx)| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(if disjoint {
-                                                    p.emerald_soft
-                                                } else {
-                                                    p.amber_soft
-                                                })
-                                                .text_color(if disjoint {
-                                                    p.on_emerald_soft
-                                                } else {
-                                                    p.on_amber_soft
-                                                })
-                                                .child(format!(
-                                                    "列名重合 {:.0}%{}",
-                                                    ratio * 100.0,
-                                                    if disjoint {
-                                                        " · 时间区间不重叠 ✓"
-                                                    } else {
-                                                        " · 时间区间重叠"
-                                                    }
-                                                )),
-                                        )
-                                        .when(rec, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_color(p.on_emerald_soft)
-                                                    .child("可安全拼接为多段单源"),
-                                            )
-                                        })
-                                        .when_some(sample_range_text, |el, txt| {
-                                            el.child(
-                                                div()
-                                                    .text_color(p.on_surface_subtle)
-                                                    .child(txt),
-                                            )
-                                        }),
-                                )
-                            })
-                            .when(append_active && !target_pills.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_color(p.on_surface_muted)
-                                                .child("拼接到:"),
-                                        )
-                                        .children(target_pills),
-                                )
-                            }),
                     )
                     .child(
                         div()
@@ -4016,11 +3696,7 @@ impl MyPlotWorkbench {
                                     .flex_1()
                                     .min_w_0()
                                     .text_color(p.on_surface_subtle)
-                                    .child(if append_active {
-                                        format!("追加后仍为单源单 X 轴：{target_label}")
-                                    } else {
-                                        "新数据源独立进入左侧列表与 X1/X2 对齐".to_string()
-                                    }),
+                                    .child("作为独立数据源导入"),
                             )
                             .child(
                                 div()
@@ -4041,27 +3717,19 @@ impl MyPlotWorkbench {
                                             .px(px(14.0))
                                             .py(px(5.0))
                                             .rounded(px(4.0))
-                                            .bg(if append_active { p.amber } else { p.primary })
-                                            .text_color(if append_active {
-                                                p.on_amber
-                                            } else {
-                                                p.on_primary
-                                            })
+                                            .bg(p.primary)
+                                            .text_color(p.on_primary)
                                             .font_semibold()
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let mut st = this.state.lock().unwrap();
                                                 if let Err(e) = st.confirm_import_modal() {
                                                     st.last_error =
-                                                        Some(format!("流式导入失败: {e}"));
+                                                        Some(format!("导入失败: {e}"));
                                                 }
                                                 cx.notify();
                                             }))
-                                            .child(if append_active {
-                                                format!("追加拼接到「{target_label}」")
-                                            } else {
-                                                "流式入库（按需勾选加载）".to_string()
-                                            }),
+                                            .child("导入"),
                                     ),
                             ),
                     ),

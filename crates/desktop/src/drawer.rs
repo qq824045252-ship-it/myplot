@@ -134,11 +134,11 @@ pub fn render_dropdown_field(
 
 fn calc_algorithm_label(tab: CalcTab) -> &'static str {
     match tab {
-        CalcTab::TempComp => "温度补偿（求系数拟合 / 套用系数正向补偿）",
-        CalcTab::CumCompare => "累计比对（真实 Δt 梯形积分 / 接料标定）",
-        CalcTab::Correlation => "相关系数矩阵（Pearson / Spearman 慢表对齐）",
-        CalcTab::Deviation => "偏差分析（绝对Δ / 相对% / 死区与合格率）",
-        CalcTab::Plugin => "外部脚本插件（~/.config/myplot/plugins/）",
+        CalcTab::TempComp => "温度补偿",
+        CalcTab::CumCompare => "累计比对",
+        CalcTab::Correlation => "相关系数",
+        CalcTab::Deviation => "偏差分析",
+        CalcTab::Plugin => "外部插件",
     }
 }
 
@@ -623,7 +623,7 @@ impl MyPlotWorkbench {
 
             CleanOpKind::ClampNegativeZero => div()
                 .text_color(p.on_surface_muted)
-                .child("将选定目标列中所有 < 0 的数值置为 0.0（空载零漂保护）。")
+                .child("将小于 0 的数值置为 0")
                 .into_any_element(),
 
             CleanOpKind::RollingFilter => div()
@@ -957,7 +957,7 @@ impl MyPlotWorkbench {
                         div()
                             .font_semibold()
                             .text_color(p.on_surface)
-                            .child("新增清洗规则（支持多选参数列、非破坏性）"),
+                            .child("新增清洗规则"),
                     )
                     .child(
                         div()
@@ -980,7 +980,7 @@ impl MyPlotWorkbench {
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            .child(div().text_color(p.on_surface_muted).child("2. 目标参数（支持多选，留空=全部列）"))
+                            .child(div().text_color(p.on_surface_muted).child("2. 目标参数（留空=全部列）"))
                             .child(multi_col_picker),
                     )
                     .child(
@@ -1002,7 +1002,7 @@ impl MyPlotWorkbench {
                     .child(op_params_ui)
                     .child(exec_primary_button(
                         "btn-add-clean-step",
-                        "+ 添加清洗规则并应用 (Polars)",
+                        "+ 添加并应用",
                         p,
                         cx.listener(|this, _, _, cx| {
                             this.add_configured_cleaning_step(cx);
@@ -1024,20 +1024,9 @@ impl MyPlotWorkbench {
             })
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_color(p.on_surface_muted)
-                            .child(format!("当前数据源清洗链 ({} 步)", step_cards.len())),
-                    )
-                    .child(
-                        div()
-                            .text_color(p.on_surface_subtle)
-                            .child("原始 raw/*.parquet 永不修改"),
-                    ),
+                    .font_semibold()
+                    .text_color(p.on_surface_muted)
+                    .child(format!("当前数据源清洗链 ({} 步)", step_cards.len())),
             )
             .child(if step_cards.is_empty() {
                 // An empty chain is ambiguous on its own: another source may well be carrying
@@ -1099,7 +1088,7 @@ impl MyPlotWorkbench {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child("暂无清洗步骤，可在上方多选目标列并添加")
+                    .child("暂无清洗规则")
                     .when(!switch_rows.is_empty(), |el| {
                         el.child(
                             div()
@@ -2388,7 +2377,7 @@ impl MyPlotWorkbench {
                                 div()
                                     .font_semibold()
                                     .text_color(p.on_surface)
-                                    .child("新增分析步骤（支持分步串联派生结果）"),
+                                    .child("分析配置"),
                             )
                             .child(step_btn(
                                 "btn-reload-json",
@@ -2443,7 +2432,7 @@ impl MyPlotWorkbench {
                     )
                     .child(exec_primary_button(
                         "btn-exec-calc-step",
-                        "▶ 执行此分析步骤 & 记录结果",
+                        "▶ 执行分析",
                         p,
                         cx.listener(|this, _, _, cx| {
                             this.run_calc_from_inputs(cx);
@@ -2497,7 +2486,7 @@ impl MyPlotWorkbench {
                     .border_1()
                     .border_color(p.border)
                     .text_color(p.on_surface_subtle)
-                    .child("尚未执行分析步骤。每步执行结果将在此按步骤保留，派生曲线自动可供下一步选用。")
+                    .child("暂无分析结果")
                     .into_any_element()
             } else {
                 div()
@@ -2807,7 +2796,7 @@ fn render_calc_step_card(
                     .child(if res.derived_layers.is_empty() {
                         "● 步骤已完成"
                     } else {
-                        "● 已输出派生图层（可直接用于下一步计算）"
+                        "● 已生成曲线"
                     })
                     .child(
                         div()

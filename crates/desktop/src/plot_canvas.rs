@@ -598,10 +598,7 @@ impl PlotCanvasView {
                     // Clicking a curve also points the cleaning drawer at ITS source, so the
                     // sidebar "已洗" badge and the drawer chain can never disagree.
                     st.set_clean_target_for_key(&hit_key);
-                    st.status_message = Some(format!(
-                        "已选中曲线「{lbl}」({}) — 纵向拖动与滚轮 Y 仅缩放该轴；点击空白处取消选中",
-                        hit_y.label()
-                    ));
+                    st.status_message = Some(format!("已选 {lbl} ({})", hit_y.label()));
                     drop(st);
                     self.drag = Some(CanvasDrag::Pan {
                         start_pos: ev.position,
@@ -749,8 +746,7 @@ impl PlotCanvasView {
                     let mut st = self.state.lock().unwrap();
                     if st.selected_curve.is_some() {
                         st.selected_curve = None;
-                        st.status_message =
-                            Some("已取消曲线单选 — 拖动与滚轮作用于全部坐标轴".into());
+                        st.status_message = None;
                         cleared = true;
                     }
                 }
@@ -846,17 +842,6 @@ impl Render for PlotCanvasView {
             .relative()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if ev.button == MouseButton::Middle && this.contains(ev.position) {
-                        this.start_forced_pan(ev.position, cx);
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.handle_pointer_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.handle_pointer_up(ev, cx)))
-            .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, cx| this.end_forced_pan(cx)))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(
                 canvas(
