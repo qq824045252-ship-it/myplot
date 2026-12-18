@@ -1,3 +1,4 @@
+use crate::icons::{IconTone, UiIcon, app_logo, ui_icon};
 use crate::plot_canvas::{CanvasEvent, PlotCanvasView, PlotTimings, paint_ruler_ticks};
 use crate::state::{DrawerMode, OpenDropdown, SegmentChip, WorkbenchState};
 use crate::tokens::{Palette, hex_to_hsla, with_alpha};
@@ -658,7 +659,7 @@ impl MyPlotWorkbench {
                                 st.sidebar_collapsed = !st.sidebar_collapsed;
                                 cx.notify();
                             }))
-                            .child("☰"),
+                            .child(ui_icon(UiIcon::Sidebar, IconTone::Muted, p.mode, 15.0)),
                     )
                     .child(
                         div()
@@ -671,7 +672,7 @@ impl MyPlotWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.primary))
+                            .child(app_logo(18.0))
                             .child(div().text_color(p.on_surface).font_semibold().child("MyPlot"))
                             .child(div().text_color(p.on_surface_subtle).child("/"))
                             .child(
@@ -683,19 +684,21 @@ impl MyPlotWorkbench {
                                 div()
                                     .id("btn-import")
                                     .ml(px(4.0))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
                                     .rounded(px(4.0))
                                     .bg(p.primary_soft)
                                     .border_1()
                                     .border_color(with_alpha(p.primary, 0.3))
-                                    .text_color(p.on_primary_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(p.primary))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_native_file_picker(cx);
                                     }))
-                                    .child("＋"),
+                                    .child(ui_icon(UiIcon::Plus, IconTone::Primary, p.mode, 12.0)),
                             ),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).bg(p.border))
@@ -710,9 +713,9 @@ impl MyPlotWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(seg_tab(
+                            .child(seg_icon_tab(
                                 "tab-view-plot",
-                                "📈",
+                                UiIcon::PlotChart,
                                 view_mode == WorkspaceViewMode::Plot,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -720,9 +723,9 @@ impl MyPlotWorkbench {
                                     cx.notify();
                                 }),
                             ))
-                            .child(seg_tab(
+                            .child(seg_icon_tab(
                                 "tab-view-table",
-                                "▦",
+                                UiIcon::DataTable,
                                 view_mode == WorkspaceViewMode::DataTable,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -734,7 +737,7 @@ impl MyPlotWorkbench {
                             )),
                     ),
             )
-            // Center group: clear tool names (拖动平移 / 框选区间), wheel zoom axis, reset
+            // Center group: pan / box-select, wheel zoom axis, reset
             .child(
                 div()
                     .flex()
@@ -751,9 +754,9 @@ impl MyPlotWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(seg_tab_primary(
+                            .child(seg_icon_tab_primary(
                                 "tool-pan",
-                                "✥",
+                                UiIcon::PanMove,
                                 tool_mode == PlotToolMode::Pan,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -763,9 +766,9 @@ impl MyPlotWorkbench {
                                     cx.notify();
                                 }),
                             ))
-                            .child(seg_tab_primary(
+                            .child(seg_icon_tab_primary(
                                 "tool-box",
-                                "▭",
+                                UiIcon::BoxSelect,
                                 tool_mode == PlotToolMode::BoxSelect,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -787,9 +790,9 @@ impl MyPlotWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(seg_tab(
+                            .child(seg_icon_tab(
                                 "wheel-xy",
-                                "⊕",
+                                UiIcon::ZoomXy,
                                 wheel_mode == WheelZoomMode::XY,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -797,9 +800,9 @@ impl MyPlotWorkbench {
                                     cx.notify();
                                 }),
                             ))
-                            .child(seg_tab(
+                            .child(seg_icon_tab(
                                 "wheel-x",
-                                "↔",
+                                UiIcon::ZoomX,
                                 wheel_mode == WheelZoomMode::X,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -807,9 +810,9 @@ impl MyPlotWorkbench {
                                     cx.notify();
                                 }),
                             ))
-                            .child(seg_tab(
+                            .child(seg_icon_tab(
                                 "wheel-y",
-                                "↕",
+                                UiIcon::ZoomY,
                                 wheel_mode == WheelZoomMode::Y,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -821,22 +824,22 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .id("btn-reset-view")
+                            .w(px(28.0))
                             .h(px(28.0))
-                            .px(px(10.0))
                             .rounded(px(6.0))
                             .bg(p.surface_elevated)
                             .border_1()
                             .border_color(p.border)
                             .flex()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_color(p.on_surface_muted)
-                            .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
+                            .hover(|s| s.border_color(p.border_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.lock().unwrap().reset_viewport();
                                 cx.notify();
                             }))
-                            .child("↺"),
+                            .child(ui_icon(UiIcon::ResetView, IconTone::Muted, p.mode, 14.0)),
                     ),
             )
             // Right group
@@ -861,11 +864,6 @@ impl MyPlotWorkbench {
                             })
                             .border_1()
                             .border_color(if drawer_open { p.primary } else { p.border })
-                            .text_color(if drawer_open {
-                                p.on_primary_soft
-                            } else {
-                                p.on_surface_muted
-                            })
                             .cursor_pointer()
                             .hover(|s| s.border_color(p.border_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -879,7 +877,16 @@ impl MyPlotWorkbench {
                                 st.open_dropdown = None;
                                 cx.notify();
                             }))
-                            .child("✦"),
+                            .child(ui_icon(
+                                UiIcon::CleanSparkle,
+                                if drawer_open {
+                                    IconTone::Primary
+                                } else {
+                                    IconTone::Muted
+                                },
+                                p.mode,
+                                15.0,
+                            )),
                     )
                     .child(
                         div()
@@ -890,7 +897,6 @@ impl MyPlotWorkbench {
                             .bg(p.surface_elevated)
                             .border_1()
                             .border_color(p.border)
-                            .text_color(p.on_surface)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -899,7 +905,12 @@ impl MyPlotWorkbench {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.export_csv_dialog(cx);
                             }))
-                            .child("⤓"),
+                            .child(ui_icon(
+                                UiIcon::ExportDownload,
+                                IconTone::Default,
+                                p.mode,
+                                15.0,
+                            )),
                     )
             )
     }
@@ -1379,7 +1390,12 @@ impl MyPlotWorkbench {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.attach_segment_dialog(src_idx, cx);
                                             }))
-                                            .child("＋")
+                                            .child(ui_icon(
+                                                UiIcon::Plus,
+                                                IconTone::Muted,
+                                                p.mode,
+                                                10.0,
+                                            ))
                                     })
                                     // Two-step safe close confirmation (prevents accidental clicks!)
                                     .child(if is_pending_close {
@@ -1441,7 +1457,12 @@ impl MyPlotWorkbench {
                                                     Some(sid_for_close.clone());
                                                 cx.notify();
                                             }))
-                                            .child("×")
+                                            .child(ui_icon(
+                                                UiIcon::Close,
+                                                IconTone::Muted,
+                                                p.mode,
+                                                10.0,
+                                            ))
                                             .into_any_element()
                                     }),
                             ),
@@ -1574,7 +1595,10 @@ impl MyPlotWorkbench {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("×"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 10.0)),
                             ),
                     ),
             );
@@ -1646,9 +1670,18 @@ impl MyPlotWorkbench {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
                                         .text_color(p.on_surface_muted)
                                         .font_medium()
-                                        .child("▤ 分析与派生图层"),
+                                        .child(ui_icon(
+                                            UiIcon::Layers,
+                                            IconTone::Muted,
+                                            p.mode,
+                                            13.0,
+                                        ))
+                                        .child("分析与派生图层"),
                                 )
                                 .child(
                                     div()
@@ -2216,12 +2249,15 @@ impl MyPlotWorkbench {
                             .items_center()
                             .gap(px(5.0))
                             .child(div().w(px(8.0)).h(px(2.0)).rounded_full().bg(p.primary))
+                            .when(ov.pinned, |el| {
+                                el.child(ui_icon(UiIcon::Pin, IconTone::Emerald, p.mode, 12.0))
+                            })
                             .child(
                                 div()
                                     .font_semibold()
                                     .text_color(p.on_surface)
                                     .child(if ov.pinned {
-                                        "📌 计算区间已锁定"
+                                        "计算区间已锁定"
                                     } else {
                                         "框选区间"
                                     }),
@@ -2237,13 +2273,12 @@ impl MyPlotWorkbench {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_color(p.on_surface_muted)
-                            .hover(|s| s.text_color(p.rose))
+                            .hover(|s| s.bg(p.rose_soft))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.lock().unwrap().clear_selection();
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 10.0)),
                     ),
             )
             .child(
@@ -2268,27 +2303,30 @@ impl MyPlotWorkbench {
                     .flex_wrap()
                     .items_center()
                     .gap(px(4.0))
-                    .child(step_btn(
+                    .child(step_icon_btn(
                         "box-sel-zoom",
-                        "🔍 放大至此区间",
+                        UiIcon::ZoomIn,
+                        "放大至此区间",
                         p,
                         cx.listener(move |this, _, _, cx| {
                             this.state.lock().unwrap().zoom_to_window(win);
                             cx.notify();
                         }),
                     ))
-                    .child(step_btn(
+                    .child(step_icon_btn(
                         "box-sel-pin",
-                        "📌 设为计算区间",
+                        UiIcon::Pin,
+                        "设为计算区间",
                         p,
                         cx.listener(move |this, _, _, cx| {
                             this.state.lock().unwrap().pin_work_window(win);
                             cx.notify();
                         }),
                     ))
-                    .child(step_btn(
+                    .child(step_icon_btn(
                         "box-sel-segment",
-                        "＋ 记为接料分段",
+                        UiIcon::Plus,
+                        "记为接料分段",
                         p,
                         cx.listener(move |this, _, _, cx| {
                             this.state.lock().unwrap().add_window_as_segment(win);
@@ -2351,13 +2389,19 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .id("close-axis-pop")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_color(p.on_surface_muted)
+                            .hover(|s| s.bg(p.surface_elevated))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.lock().unwrap().open_dropdown = None;
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 10.0)),
                     ),
             )
             // Checked-only parameter switcher for Y1 / Y2 (User Feedback #2!)
@@ -2495,9 +2539,10 @@ impl MyPlotWorkbench {
                             "☐ 抗尖峰自适应 (P1~P99)"
                         }),
                 )
-                .child(step_btn(
+                .child(step_icon_btn(
                     "btn-autofit-this-y",
-                    "↺ 自动适配当前轴量程",
+                    UiIcon::ResetView,
+                    "自动适配当前轴量程",
                     p,
                     cx.listener(move |this, _, _, cx| {
                         this.state.lock().unwrap().auto_scale_single_y(slot);
@@ -2777,8 +2822,12 @@ impl MyPlotWorkbench {
                         .gap(px(6.0))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .text_color(p.on_amber_soft)
-                                .child("⚠ X2 偏移已变动，派生曲线可能已失效"),
+                                .child(ui_icon(UiIcon::Warning, IconTone::Amber, p.mode, 13.0))
+                                .child("X2 偏移已变动，派生曲线可能已失效"),
                         )
                         .child(
                             div()
@@ -3040,9 +3089,9 @@ impl MyPlotWorkbench {
                                 cx.notify();
                             }),
                         ))
-                        .child(compact_step_btn(
+                        .child(compact_icon_btn(
                             "btn-seg-compact",
-                            "⇥",
+                            UiIcon::StitchEnd,
                             p,
                             cx.listener(move |this, _, _, cx| {
                                 if let Ok(mut st) = this.state.lock() {
@@ -3059,17 +3108,15 @@ impl MyPlotWorkbench {
                             div()
                                 .id("btn-seg-lock")
                                 .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(1.0))
+                                .w(px(22.0))
+                                .h(px(20.0))
                                 .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .bg(if locked { p.emerald_soft } else { p.surface_elevated })
                                 .border_1()
                                 .border_color(if locked { p.emerald } else { p.border })
-                                .text_color(if locked {
-                                    p.on_emerald_soft
-                                } else {
-                                    p.on_surface_muted
-                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Ok(mut st) = this.state.lock() {
@@ -3077,7 +3124,16 @@ impl MyPlotWorkbench {
                                     }
                                     cx.notify();
                                 }))
-                                .child(if locked { "🔒" } else { "🔓" }),
+                                .child(ui_icon(
+                                    if locked { UiIcon::Lock } else { UiIcon::Unlock },
+                                    if locked {
+                                        IconTone::Emerald
+                                    } else {
+                                        IconTone::Muted
+                                    },
+                                    p.mode,
+                                    12.0,
+                                )),
                         ),
                 )
             })
@@ -3212,9 +3268,12 @@ impl MyPlotWorkbench {
                                                 .absolute()
                                                 .right(px(6.0))
                                                 .top(px(3.0))
-                                                .px(px(5.0))
-                                                .py(px(1.0))
+                                                .w(px(20.0))
+                                                .h(px(16.0))
                                                 .rounded(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .bg(with_alpha(p.canvas, 0.9))
                                                 .border_1()
                                                 .border_color(if x2_locked {
@@ -3222,12 +3281,20 @@ impl MyPlotWorkbench {
                                                 } else {
                                                     with_alpha(p.amber, 0.4)
                                                 })
-                                                .text_color(if x2_locked {
-                                                    p.on_emerald_soft
-                                                } else {
-                                                    p.on_amber_soft
-                                                })
-                                                .child(if x2_locked { "🔒" } else { "⇄" }),
+                                                .child(ui_icon(
+                                                    if x2_locked {
+                                                        UiIcon::Lock
+                                                    } else {
+                                                        UiIcon::ScrubDrag
+                                                    },
+                                                    if x2_locked {
+                                                        IconTone::Emerald
+                                                    } else {
+                                                        IconTone::Amber
+                                                    },
+                                                    p.mode,
+                                                    11.0,
+                                                )),
                                         ),
                                 )
                                 // Adaptive micro-adjust cluster: shrinks AND wraps, so no button is clipped.
@@ -3240,18 +3307,18 @@ impl MyPlotWorkbench {
                                         .items_center()
                                         .justify_end()
                                         .gap(px(3.0))
-                                        .child(compact_step_btn(
+                                        .child(compact_icon_btn(
                                             "btn-align-start",
-                                            "⇤",
+                                            UiIcon::AlignStart,
                                             p,
                                             cx.listener(|this, _, _, cx| {
                                                 this.state.lock().unwrap().align_x2_start_to_x1();
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(compact_step_btn(
+                                        .child(compact_icon_btn(
                                             "btn-stitch",
-                                            "⇥",
+                                            UiIcon::StitchEnd,
                                             p,
                                             cx.listener(|this, _, _, cx| {
                                                 this.state
@@ -3315,9 +3382,12 @@ impl MyPlotWorkbench {
                                             div()
                                                 .id("btn-lock-x2")
                                                 .flex_shrink_0()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
+                                                .w(px(24.0))
+                                                .h(px(20.0))
                                                 .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .bg(if x2_locked {
                                                     p.emerald_soft
                                                 } else {
@@ -3329,18 +3399,26 @@ impl MyPlotWorkbench {
                                                 } else {
                                                     p.amber
                                                 })
-                                                .text_color(if x2_locked {
-                                                    p.on_emerald_soft
-                                                } else {
-                                                    p.on_amber_soft
-                                                })
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let mut st = this.state.lock().unwrap();
                                                     st.session.x2_locked = !st.session.x2_locked;
                                                     cx.notify();
                                                 }))
-                                                .child(if x2_locked { "🔒" } else { "🔓" }),
+                                                .child(ui_icon(
+                                                    if x2_locked {
+                                                        UiIcon::Lock
+                                                    } else {
+                                                        UiIcon::Unlock
+                                                    },
+                                                    if x2_locked {
+                                                        IconTone::Emerald
+                                                    } else {
+                                                        IconTone::Amber
+                                                    },
+                                                    p.mode,
+                                                    13.0,
+                                                )),
                                         ),
                                 ),
                         ),
@@ -3412,11 +3490,16 @@ impl MyPlotWorkbench {
                                 };
                                 cx.notify();
                             }))
-                            .child(if self.state.lock().unwrap().session.theme == ThemeMode::Dark {
-                                "◐"
-                            } else {
-                                "◑"
-                            }),
+                            .child(ui_icon(
+                                if p.mode == ThemeMode::Dark {
+                                    UiIcon::ThemeMoon
+                                } else {
+                                    UiIcon::ThemeSun
+                                },
+                                IconTone::Muted,
+                                p.mode,
+                                12.0,
+                            )),
                     )
                     .child(format!(
                         "X1: {} — {}",
@@ -3583,15 +3666,20 @@ impl MyPlotWorkbench {
                     } else {
                         div()
                             .id(close_id)
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_color(p.on_surface_subtle)
-                            .hover(|s| s.text_color(p.on_rose_soft))
+                            .hover(|s| s.bg(p.rose_soft))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.lock().unwrap().pending_close_source =
                                     Some(sid_c.clone());
                                 cx.notify();
                             }))
-                            .child("×")
+                            .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 10.0))
                             .into_any_element()
                     })
             })
@@ -3863,13 +3951,19 @@ impl MyPlotWorkbench {
                             .child(
                                 div()
                                     .id("imp-close")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_color(p.on_surface_muted)
+                                    .hover(|s| s.bg(p.surface_elevated))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.lock().unwrap().import_modal = None;
                                         cx.notify();
                                     }))
-                                    .child("×"),
+                                    .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 12.0)),
                             ),
                     )
                     .when(!sheet_pills.is_empty(), |el| {
@@ -4032,6 +4126,136 @@ fn format_axis_tick(v: f64) -> String {
     }
 }
 
+pub fn seg_icon_tab(
+    id: &'static str,
+    icon: UiIcon,
+    active: bool,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(26.0))
+        .h(px(22.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if active {
+            p.surface_elevated
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .border_1()
+        .border_color(if active {
+            p.border_strong
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(|s| s.bg(p.surface_elevated))
+        .on_click(on_click)
+        .child(ui_icon(
+            icon,
+            if active {
+                IconTone::Default
+            } else {
+                IconTone::Muted
+            },
+            p.mode,
+            14.0,
+        ))
+}
+
+pub fn seg_icon_tab_primary(
+    id: &'static str,
+    icon: UiIcon,
+    active: bool,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(26.0))
+        .h(px(22.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if active {
+            p.primary_soft
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .border_1()
+        .border_color(if active {
+            with_alpha(p.primary, 0.35)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(|s| s.bg(if active { p.primary_soft } else { p.surface_elevated }))
+        .on_click(on_click)
+        .child(ui_icon(
+            icon,
+            if active {
+                IconTone::Primary
+            } else {
+                IconTone::Muted
+            },
+            p.mode,
+            14.0,
+        ))
+}
+
+pub fn seg_icon_label_tab_primary(
+    id: &'static str,
+    icon: UiIcon,
+    label: &'static str,
+    active: bool,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .bg(if active {
+            p.primary_soft
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .border_1()
+        .border_color(if active {
+            with_alpha(p.primary, 0.35)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if active {
+            p.on_primary_soft
+        } else {
+            p.on_surface_muted
+        })
+        .on_click(on_click)
+        .child(ui_icon(
+            icon,
+            if active {
+                IconTone::Primary
+            } else {
+                IconTone::Muted
+            },
+            p.mode,
+            13.0,
+        ))
+        .child(label)
+}
+
+#[allow(dead_code)]
 pub fn seg_tab(
     id: &'static str,
     label: &'static str,
@@ -4144,6 +4368,83 @@ pub fn compact_step_btn(
         .cursor_pointer()
         .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
         .on_click(on_click)
+        .child(label)
+}
+
+pub fn step_icon_btn(
+    id: &'static str,
+    icon: UiIcon,
+    label: &'static str,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .bg(p.surface_elevated)
+        .border_1()
+        .border_color(p.border)
+        .text_color(p.on_surface_muted)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
+        .on_click(on_click)
+        .child(ui_icon(icon, IconTone::Muted, p.mode, 12.0))
+        .child(label)
+}
+
+pub fn compact_icon_btn(
+    id: &'static str,
+    icon: UiIcon,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(22.0))
+        .h(px(20.0))
+        .rounded(px(3.0))
+        .bg(p.surface_elevated)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.border_color(p.border_strong))
+        .on_click(on_click)
+        .child(ui_icon(icon, IconTone::Muted, p.mode, 12.0))
+}
+
+pub fn exec_primary_icon_button(
+    id: &'static str,
+    icon: UiIcon,
+    label: &'static str,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .py(px(7.0))
+        .px(px(12.0))
+        .rounded(px(6.0))
+        .bg(p.primary)
+        .text_color(p.on_primary)
+        .font_semibold()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.9))
+        .on_click(on_click)
+        .child(ui_icon(icon, IconTone::OnPrimary, p.mode, 12.0))
         .child(label)
 }
 

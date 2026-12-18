@@ -1,4 +1,5 @@
 mod drawer;
+mod icons;
 mod plot_canvas;
 mod state;
 mod tokens;
@@ -43,7 +44,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(icons::MyPlotAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::Theme::change(

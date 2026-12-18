@@ -1,9 +1,13 @@
+use crate::icons::{IconTone, UiIcon, ui_icon};
 use crate::state::{
     CalcStepRecord, CleanOpKind, CumUnitChoice, DerivedBuilderKind, DrawerMode, OpenDropdown,
     WorkbenchState,
 };
 use crate::tokens::{Palette, with_alpha};
-use crate::workbench::{MyPlotWorkbench, exec_primary_button, seg_tab_primary, step_btn};
+use crate::workbench::{
+    MyPlotWorkbench, exec_primary_button, exec_primary_icon_button, seg_icon_label_tab_primary,
+    seg_tab_primary, step_btn,
+};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
@@ -181,9 +185,10 @@ impl MyPlotWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(seg_tab_primary(
+                            .child(seg_icon_label_tab_primary(
                                 "drawer-mode-clean",
-                                "✦ 数据清洗",
+                                UiIcon::CleanSparkle,
+                                "数据清洗",
                                 mode == DrawerMode::Clean,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -193,9 +198,10 @@ impl MyPlotWorkbench {
                                     cx.notify();
                                 }),
                             ))
-                            .child(seg_tab_primary(
+                            .child(seg_icon_label_tab_primary(
                                 "drawer-mode-calc",
-                                "ƒx 分析计算",
+                                UiIcon::CalcFx,
+                                "分析计算",
                                 mode == DrawerMode::Calc,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -216,15 +222,14 @@ impl MyPlotWorkbench {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_color(p.on_surface_muted)
-                            .hover(|s| s.bg(p.surface_elevated).text_color(p.on_surface))
+                            .hover(|s| s.bg(p.surface_elevated))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut st = this.state.lock().unwrap();
                                 st.drawer_mode = None;
                                 st.open_dropdown = None;
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 12.0)),
                     ),
             )
             .child(match mode {
@@ -917,9 +922,14 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .id(del_id)
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_color(p.on_surface_subtle)
-                            .hover(|s| s.text_color(p.rose))
+                            .hover(|s| s.bg(p.rose_soft))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut st = this.state.lock().unwrap();
                                 if let Some(ent) = st.session.sources.get_mut(src_idx) {
@@ -930,7 +940,7 @@ impl MyPlotWorkbench {
                                 let _ = st.reapply_cleaning(src_idx);
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 10.0)),
                     )
             })
             .collect();
@@ -1970,9 +1980,14 @@ impl MyPlotWorkbench {
                                     .child(
                                         div()
                                             .id(del_id)
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(3.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor_pointer()
-                                            .text_color(p.on_surface_subtle)
-                                            .hover(|s| s.text_color(p.rose))
+                                            .hover(|s| s.bg(p.rose_soft))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let mut st = this.state.lock().unwrap();
                                                 if i < st.session.segments.len() {
@@ -1980,7 +1995,12 @@ impl MyPlotWorkbench {
                                                 }
                                                 cx.notify();
                                             }))
-                                            .child("×"),
+                                            .child(ui_icon(
+                                                UiIcon::Close,
+                                                IconTone::Muted,
+                                                p.mode,
+                                                10.0,
+                                            )),
                                     )
                             })),
                     )
@@ -2591,9 +2611,10 @@ impl MyPlotWorkbench {
                             .border_color(p.border)
                             .child(algo_params_ui),
                     )
-                    .child(exec_primary_button(
+                    .child(exec_primary_icon_button(
                         "btn-exec-calc-step",
-                        "▶ 执行分析",
+                        UiIcon::Play,
+                        "执行分析",
                         p,
                         cx.listener(|this, _, _, cx| {
                             this.run_calc_from_inputs(cx);
@@ -2818,9 +2839,14 @@ fn render_calc_step_card(
                             // R², key metrics and the segment table survive a paste.
                             div()
                                 .id(copy_id)
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
-                                .text_color(p.on_surface_subtle)
-                                .hover(|s| s.text_color(p.primary))
+                                .hover(|s| s.bg(p.surface_elevated))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let text = {
                                         let st = this.state.lock().unwrap();
@@ -2833,7 +2859,7 @@ fn render_calc_step_card(
                                         gpui_kit::ClipboardItem::new_string(text),
                                     );
                                 }))
-                                .child("⧉"),
+                                .child(ui_icon(UiIcon::Copy, IconTone::Muted, p.mode, 12.0)),
                         )
                         .when(!step.result.coefficients.is_empty(), |el| {
                             // A fitted card can be replayed forward in one click: switch to
@@ -2888,15 +2914,20 @@ fn render_calc_step_card(
                         .child(
                             div()
                                 .id(del_id)
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
-                                .text_color(p.on_surface_subtle)
-                                .hover(|s| s.text_color(p.rose))
+                                .hover(|s| s.bg(p.rose_soft))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut st = this.state.lock().unwrap();
                                     st.drop_result_card(idx);
                                     cx.notify();
                                 }))
-                                .child("×"),
+                                .child(ui_icon(UiIcon::Close, IconTone::Muted, p.mode, 10.0)),
                         ),
                 ),
         )

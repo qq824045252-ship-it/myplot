@@ -5,6 +5,7 @@ use myplot_contract::ThemeMode;
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub mode: ThemeMode,
     pub canvas: Hsla,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
@@ -50,6 +51,7 @@ impl Palette {
     /// Exact Stitch Dark Native Desktop tokens from `myplot_1/code.html` & `MYPLOT_SPEC.md` Section 8.
     pub fn dark() -> Self {
         Self {
+            mode: ThemeMode::Dark,
             canvas: rgb(0x0A0C10).into(),
             surface: rgb(0x11141B).into(),
             surface_elevated: rgb(0x181C26).into(),
@@ -87,6 +89,7 @@ impl Palette {
 
     pub fn light() -> Self {
         Self {
+            mode: ThemeMode::Light,
             canvas: rgb(0xF8FAFC).into(),
             surface: rgb(0xFFFFFF).into(),
             surface_elevated: rgb(0xF1F5F9).into(),
