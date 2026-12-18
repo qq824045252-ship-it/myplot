@@ -1,6 +1,4 @@
-use crate::plot_canvas::{
-    PlotFrame, PlottedSeries, hit_test_curve, paint_ruler_ticks, paint_scientific_plot,
-};
+use crate::plot_canvas::{CanvasEvent, PlotCanvasView, PlotTimings, paint_ruler_ticks};
 use crate::state::{DrawerMode, OpenDropdown, WorkbenchState};
 use crate::tokens::{Palette, hex_to_hsla, with_alpha};
 use gpui_kit::base::StyledExt as _;
@@ -9,30 +7,20 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, canvas, div, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas,
+    div, px,
 };
 use myplot_contract::*;
-use myplot_viewport::{
-    crosshair_lookup, format_epoch_ms_hms, format_epoch_ms_hms_tenth, format_offset_ms,
-    m4_downsample, nice_ticks,
-};
-use std::cell::{Cell, RefCell};
+use myplot_viewport::{format_epoch_ms_hms, format_offset_ms, nice_ticks};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
+/// Drags owned by the WORKBENCH (axis gutters and the X2 alignment dock).
+/// Panning / box-selecting inside the plot itself lives in `PlotCanvasView`.
 #[derive(Debug, Clone, Copy)]
 enum DragKind {
-    PlotPan {
-        start_pos: Point<Pixels>,
-        last_pos: Point<Pixels>,
-        moved: bool,
-    },
-    PlotBoxSelect {
-        start_nx: f64,
-    },
     Y1AxisPan {
         last_y: Pixels,
     },
@@ -75,9 +63,10 @@ pub struct MyPlotWorkbench {
 
     _subscriptions: Vec<Subscription>,
     drag: Option<DragKind>,
-    last_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_x2_bounds: Rc<Cell<Bounds<Pixels>>>,
-    last_frame: Rc<RefCell<Option<PlotFrame>>>,
+    /// The scientific plot is a separate entity: pointer moves, drags and hover land on it only,
+    /// so this workbench tree (toolbar / sidebar / drawer / dock) is no longer rebuilt per move.
+    canvas: Entity<PlotCanvasView>,
 }
 
 impl MyPlotWorkbench {
@@ -172,6 +161,12 @@ impl MyPlotWorkbench {
                 .placeholder("如 1.0")
         });
 
+        // The plot is its own entity. Events it emits mean "the surrounding UI is stale now":
+        // a curve got selected, a box selection landed, or the viewport moved enough that the
+        // axis gutters / dock rulers need new labels.
+        let canvas = cx.new(|_cx| PlotCanvasView::new(state.clone()));
+        let canvas_sub = cx.subscribe(&canvas, |_this, _, _ev: &CanvasEvent, cx| cx.notify());
+
         Self {
             state,
             filter_input,
@@ -192,169 +187,11 @@ impl MyPlotWorkbench {
             cum_manual_weight_input,
             dev_deadzone_input,
             dev_tolerance_input,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, canvas_sub],
             drag: None,
-            last_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             last_x2_bounds: Rc::new(Cell::new(Bounds::default())),
-            last_frame: Rc::new(RefCell::new(None)),
+            canvas,
         }
-    }
-
-    fn build_plot_frame(&self) -> (PlotFrame, f64, usize) {
-        let t0 = Instant::now();
-        let mut st = self.state.lock().unwrap();
-        let palette = Palette::for_mode(st.session.theme);
-        let viewport = st.viewport.clone();
-        let hover_x_norm = st.hover_x_norm;
-        let hover_t_ms = hover_x_norm.map(|nx| viewport.norm_x_to_time(nx));
-        let gap_mult = st.session.gap_multiplier.max(1.0);
-
-        let plot_w: f32 = self.last_plot_bounds.get().size.width.into();
-        let pixel_w = (plot_w.round() as usize).clamp(320, 2400);
-
-        let mut plotted = Vec::new();
-        let mut primary_filled = false;
-        let mut total_visible_pts = 0usize;
-
-        // Load ONLY checked/visible columns from Parquet into LRU cache!
-        let mut jobs: Vec<(
-            SeriesKey,
-            String,
-            String,
-            Option<String>,
-            std::path::PathBuf,
-            String,
-            i64,
-            i64,
-            YAxisSlot,
-            String,
-            bool,
-            bool,
-        )> = Vec::new();
-
-        for (src_idx, (entry, loaded)) in
-            st.session.sources.iter().zip(st.loaded.iter()).enumerate()
-        {
-            let prefix = (b'A' + (src_idx as u8 % 26)) as char;
-            for col in &loaded.meta.columns {
-                if let Some(cfg) = entry.visible_columns.get(&col.col_id) {
-                    if cfg.visible {
-                        let unit = entry
-                            .unit_overrides
-                            .get(&col.col_id)
-                            .cloned()
-                            .or_else(|| col.unit.clone());
-                        jobs.push((
-                            SeriesKey::source(entry.source_id.clone(), col.col_id.clone()),
-                            format!("{prefix} · {}", col.display_name),
-                            col.display_name.clone(),
-                            unit,
-                            loaded.active_parquet.clone(),
-                            col.col_id.clone(),
-                            entry.offset_ms,
-                            loaded.meta.median_dt_ms,
-                            cfg.y_axis,
-                            cfg.color_hex.clone(),
-                            cfg.dashed,
-                            false,
-                        ));
-                    }
-                }
-            }
-        }
-
-        for layer in &st.session.derived_layers {
-            if layer.visible {
-                jobs.push((
-                    SeriesKey::derived(layer.run_id.clone(), layer.col_id.clone()),
-                    layer.display_name.clone(),
-                    layer.display_name.clone(),
-                    layer.unit.clone(),
-                    layer.parquet_path.clone(),
-                    layer.col_id.clone(),
-                    0,
-                    1000,
-                    layer.y_axis,
-                    layer.color_hex.clone(),
-                    layer.dashed,
-                    layer.stale,
-                ));
-            }
-        }
-
-        let selected_key = st.selected_curve.as_ref().map(|sc| sc.key.clone());
-
-        for (
-            key,
-            legend_label,
-            short_label,
-            unit,
-            pq_path,
-            col_id,
-            offset_ms,
-            median_dt_ms,
-            y_axis,
-            color_hex,
-            dashed,
-            stale,
-        ) in jobs
-        {
-            let Ok(ts) = st.cache.get_timestamps(&pq_path) else {
-                continue;
-            };
-            let Ok(vs) = st.cache.get_column(&pq_path, &col_id) else {
-                continue;
-            };
-            total_visible_pts = total_visible_pts.max(ts.len());
-            let gap_ms = ((median_dt_ms.max(1) as f64) * gap_mult).round() as i64;
-            let segments = m4_downsample(
-                &ts,
-                &vs,
-                offset_ms,
-                viewport.x_start_ms,
-                viewport.x_end_ms,
-                pixel_w,
-                gap_ms,
-            );
-            let crosshair_value = hover_t_ms
-                .and_then(|t| crosshair_lookup(&ts, &vs, offset_ms, t))
-                .map(|h| (h.index, h.aligned_t_ms, h.value));
-
-            let selected = selected_key.as_ref() == Some(&key);
-            let fill_area = !primary_filled && y_axis == YAxisSlot::Y1 && !dashed;
-            if fill_area {
-                primary_filled = true;
-            }
-
-            plotted.push(PlottedSeries {
-                key,
-                legend_label,
-                short_label,
-                unit,
-                y_axis,
-                color: hex_to_hsla(&color_hex),
-                dashed,
-                selected,
-                stale,
-                fill_area,
-                segments,
-                crosshair_value,
-            });
-        }
-
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        st.last_render_ms = elapsed_ms;
-
-        let frame = PlotFrame {
-            palette,
-            viewport,
-            series: plotted,
-            work_window: st.session.work_window,
-            box_drag: st.box_select_drag,
-            hover_x_norm,
-        };
-        *self.last_frame.borrow_mut() = Some(frame.clone());
-        (frame, elapsed_ms, total_visible_pts)
     }
 
     fn open_native_file_picker(&mut self, cx: &mut Context<Self>) {
@@ -391,95 +228,27 @@ impl MyPlotWorkbench {
         }
     }
 
-    fn handle_plot_mouse_down(
-        &mut self,
-        ev: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if ev.button != MouseButton::Left {
-            return;
-        }
-        let bounds = self.last_plot_bounds.get();
-        let w: f32 = bounds.size.width.into();
-        let h: f32 = bounds.size.height.into();
-        if w <= 1.0 || h <= 1.0 {
-            return;
-        }
-        let rel_x: f32 = (ev.position.x - bounds.origin.x).into();
-        let rel_y: f32 = (ev.position.y - bounds.origin.y).into();
-        let nx = (rel_x / w).clamp(0.0, 1.0) as f64;
-        let ny = (rel_y / h).clamp(0.0, 1.0) as f64;
-
-        let tool = {
-            let mut st = self.state.lock().unwrap();
-            st.open_dropdown = None;
-            st.tool_mode
-        };
-
-        if ev.click_count >= 2 {
-            self.state.lock().unwrap().reset_viewport();
-            cx.notify();
-            return;
-        }
-
-        match tool {
-            PlotToolMode::Pan => {
-                // Direct curve hit-test on click so user can select any curve right on the canvas!
-                if let Some(frame) = self.last_frame.borrow().as_ref() {
-                    if let Some((hit_key, hit_y)) = hit_test_curve(frame, nx, ny, h, 14.0) {
-                        let mut st = self.state.lock().unwrap();
-                        let lbl = st.label_for_key(Some(&hit_key));
-                        st.selected_curve = Some(SelectedCurve {
-                            key: hit_key,
-                            y_axis: hit_y,
-                        });
-                        st.status_message = Some(format!(
-                            "已选中曲线「{lbl}」({}) — 纵向拖动与滚轮 Y 仅缩放该轴；点击空白处取消选中",
-                            hit_y.label()
-                        ));
-                        cx.notify();
-                    }
-                }
-                self.drag = Some(DragKind::PlotPan {
-                    start_pos: ev.position,
-                    last_pos: ev.position,
-                    moved: false,
-                });
-            }
-            PlotToolMode::BoxSelect => {
-                self.drag = Some(DragKind::PlotBoxSelect { start_nx: nx });
-                self.state.lock().unwrap().box_select_drag = Some((nx, nx));
-                cx.notify();
-            }
-        }
-    }
-
     fn handle_global_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let plot_bounds = self.last_plot_bounds.get();
+        // Pointer interaction over the plot belongs to the canvas entity: forwarding it
+        // re-renders ONLY the canvas (cached Paths, no tree rebuild) while this workbench
+        // keeps handling the axis-gutter / X2-dock drags it owns.
+        let plot_bounds = self.canvas.read(cx).plot_bounds();
         let pw: f32 = plot_bounds.size.width.into();
         let ph: f32 = plot_bounds.size.height.into();
-
-        if pw > 1.0
+        let inside_plot = pw > 1.0
             && ph > 1.0
             && ev.position.x >= plot_bounds.origin.x
             && ev.position.x <= plot_bounds.origin.x + plot_bounds.size.width
             && ev.position.y >= plot_bounds.origin.y
-            && ev.position.y <= plot_bounds.origin.y + plot_bounds.size.height
-        {
-            let rx: f32 = (ev.position.x - plot_bounds.origin.x).into();
-            let nx = (rx / pw).clamp(0.0, 1.0) as f64;
-            let mut st = self.state.lock().unwrap();
-            st.hover_x_norm = Some(nx);
-            drop(st);
-            if self.drag.is_none() {
-                cx.notify();
-            }
+            && ev.position.y <= plot_bounds.origin.y + plot_bounds.size.height;
+        if inside_plot || self.canvas.read(cx).has_active_drag() {
+            self.canvas
+                .update(cx, |view, cx| view.handle_pointer_move(ev, cx));
         }
 
         let Some(drag) = self.drag else {
@@ -487,39 +256,6 @@ impl MyPlotWorkbench {
         };
 
         match drag {
-            DragKind::PlotPan {
-                start_pos,
-                last_pos,
-                mut moved,
-            } => {
-                if pw > 1.0 && ph > 1.0 {
-                    let dx: f32 = (ev.position.x - last_pos.x).into();
-                    let dy: f32 = (ev.position.y - last_pos.y).into();
-                    let tot_dx: f32 = (ev.position.x - start_pos.x).into();
-                    let tot_dy: f32 = (ev.position.y - start_pos.y).into();
-                    if tot_dx.hypot(tot_dy) > 3.0 {
-                        moved = true;
-                    }
-                    let dx_norm = (dx / pw) as f64;
-                    let dy_norm = (dy / ph) as f64;
-
-                    let mut st = self.state.lock().unwrap();
-                    st.viewport.pan_x(dx_norm);
-                    if let Some(sel) = &st.selected_curve {
-                        let slot = sel.y_axis;
-                        st.viewport.y_range_mut(slot).pan(dy_norm);
-                    } else {
-                        st.viewport.y1.pan(dy_norm);
-                        st.viewport.y2.pan(dy_norm);
-                    }
-                    self.drag = Some(DragKind::PlotPan {
-                        start_pos,
-                        last_pos: ev.position,
-                        moved,
-                    });
-                    cx.notify();
-                }
-            }
             DragKind::Y1AxisPan { last_y } => {
                 if ph > 1.0 {
                     let dy: f32 = (ev.position.y - last_y).into();
@@ -554,14 +290,6 @@ impl MyPlotWorkbench {
                     cx.notify();
                 }
             }
-            DragKind::PlotBoxSelect { start_nx } => {
-                if pw > 1.0 {
-                    let rx: f32 = (ev.position.x - plot_bounds.origin.x).into();
-                    let cur_nx = (rx / pw).clamp(0.0, 1.0) as f64;
-                    self.state.lock().unwrap().box_select_drag = Some((start_nx, cur_nx));
-                    cx.notify();
-                }
-            }
             DragKind::X2Scrub { last_x } => {
                 let x2_w: f32 = self.last_x2_bounds.get().size.width.into();
                 if x2_w > 1.0 {
@@ -587,94 +315,61 @@ impl MyPlotWorkbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.drag.take() {
-            Some(DragKind::PlotBoxSelect { .. }) => {
-                let mut st = self.state.lock().unwrap();
-                if let Some((a, b)) = st.box_select_drag.take() {
-                    if (b - a).abs() > 0.01 {
-                        let t0 = st.viewport.norm_x_to_time(a.min(b));
-                        let t1 = st.viewport.norm_x_to_time(a.max(b));
-                        let win = TimeWindow::normalized(t0, t1);
-                        st.session.work_window = Some(win);
-                        st.status_message = Some(format!(
-                            "已框选工作区间: {} — {}（分析计算将仅作用于此区间）",
-                            format_epoch_ms_hms(win.t_start_ms),
-                            format_epoch_ms_hms(win.t_end_ms)
-                        ));
-                    }
-                }
-                cx.notify();
+        // The canvas owns plot drags; the workbench owns gutter / dock drags.
+        match ev.button {
+            MouseButton::Left => {
+                self.canvas
+                    .update(cx, |view, cx| view.handle_pointer_up(ev, cx));
             }
-            Some(DragKind::PlotPan { moved: false, .. }) => {
-                // Single click on empty plot canvas (no curve hit) clears curve selection
-                let bounds = self.last_plot_bounds.get();
-                let w: f32 = bounds.size.width.into();
-                let h: f32 = bounds.size.height.into();
-                if w > 1.0 && h > 1.0 {
-                    let rx: f32 = (ev.position.x - bounds.origin.x).into();
-                    let ry: f32 = (ev.position.y - bounds.origin.y).into();
-                    let nx = (rx / w).clamp(0.0, 1.0) as f64;
-                    let ny = (ry / h).clamp(0.0, 1.0) as f64;
-                    if let Some(frame) = self.last_frame.borrow().as_ref() {
-                        if hit_test_curve(frame, nx, ny, h, 14.0).is_none() {
-                            let mut st = self.state.lock().unwrap();
-                            if st.selected_curve.is_some() {
-                                st.selected_curve = None;
-                                st.status_message =
-                                    Some("已取消曲线单选 — 拖动与滚轮作用于全部坐标轴".into());
-                                cx.notify();
-                            }
-                        }
-                    }
-                }
+            MouseButton::Middle => {
+                self.canvas.update(cx, |view, cx| view.end_forced_pan(cx));
             }
             _ => {}
         }
+        self.drag = None;
     }
 
-    fn handle_plot_scroll(
+    /// Middle-button press anywhere over the plot forwards to the canvas, which forces an
+    /// X + Y1 + Y2 pan regardless of tool mode / curve selection (works over legend pills,
+    /// the hint card and the box-selection bar too).
+    fn handle_root_middle_down(
         &mut self,
-        ev: &ScrollEvent,
+        ev: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(factor) = scroll_zoom_factor(ev) else {
+        if ev.button != MouseButton::Middle {
             return;
-        };
-        let bounds = self.last_plot_bounds.get();
-        let w: f32 = bounds.size.width.into();
-        let h: f32 = bounds.size.height.into();
-        let anchor_nx = if w > 1.0 {
-            let rx: f32 = (ev.position.x - bounds.origin.x).into();
-            (rx / w).clamp(0.0, 1.0) as f64
-        } else {
-            0.5
-        };
-        let anchor_ny = if h > 1.0 {
-            let ry: f32 = (ev.position.y - bounds.origin.y).into();
-            (ry / h).clamp(0.0, 1.0) as f64
-        } else {
-            0.5
-        };
-
-        let mut st = self.state.lock().unwrap();
-        let mode = st.wheel_zoom_mode;
-        if matches!(mode, WheelZoomMode::XY | WheelZoomMode::X) {
-            st.viewport.zoom_x(anchor_nx, factor);
         }
-        if matches!(mode, WheelZoomMode::XY | WheelZoomMode::Y) {
-            if let Some(sel) = &st.selected_curve {
-                let slot = sel.y_axis;
-                st.viewport.y_range_mut(slot).zoom_around(anchor_ny, factor);
-            } else {
-                st.viewport.y1.zoom_around(anchor_ny, factor);
-                st.viewport.y2.zoom_around(anchor_ny, factor);
-            }
+        let b = self.canvas.read(cx).plot_bounds();
+        let inside = ev.position.x >= b.origin.x
+            && ev.position.x <= b.origin.x + b.size.width
+            && ev.position.y >= b.origin.y
+            && ev.position.y <= b.origin.y + b.size.height;
+        if inside {
+            self.canvas
+                .update(cx, |view, cx| view.start_forced_pan(ev.position, cx));
         }
-        cx.notify();
     }
+
+    /// Root-level left press: clicking anywhere outside an open dropdown collapses it
+    /// (dropdown triggers / menus call `stop_propagation` so they are excluded).
+    fn handle_root_mouse_down(
+        &mut self,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        if st.open_dropdown.is_some() {
+            st.open_dropdown = None;
+            cx.notify();
+        }
+    }
+
 }
 
+/// Wheel zoom factor for the axis gutters (`< 1.0` zooms in, `> 1.0` zooms out).
 fn scroll_zoom_factor(ev: &ScrollEvent) -> Option<f64> {
     let dy: f32 = match ev.delta {
         ScrollDelta::Lines(pt) => pt.y,
@@ -694,8 +389,17 @@ fn scroll_zoom_factor(ev: &ScrollEvent) -> Option<f64> {
 
 impl Render for MyPlotWorkbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (frame, render_ms, total_pts) = self.build_plot_frame();
-        let p = frame.palette;
+        let p = Palette::for_mode(self.state.lock().unwrap().session.theme);
+
+        // Anything the workbench changed (import, cleaning, visibility toggle, axis move,
+        // X2 offset...) must reach the canvas entity, which owns the cached curve geometry.
+        let scene_rev = self.state.lock().unwrap().scene_revision();
+        if self.canvas.read(cx).rendered_revision() != scene_rev {
+            self.canvas.update(cx, |view, cx| {
+                view.invalidate();
+                cx.notify();
+            });
+        }
 
         let (
             sidebar_collapsed,
@@ -717,6 +421,9 @@ impl Render for MyPlotWorkbench {
             has_import_modal,
             status_toast,
             last_error,
+            viewport,
+            legend,
+            total_pts,
         ) = {
             let mut st = self.state.lock().unwrap();
             if st.view_mode == WorkspaceViewMode::DataTable && st.cached_table_page.is_none() {
@@ -749,8 +456,16 @@ impl Render for MyPlotWorkbench {
                 st.import_modal.is_some(),
                 st.status_message.clone(),
                 st.last_error.clone(),
+                st.viewport.clone(),
+                st.visible_series_meta(),
+                st.loaded
+                    .iter()
+                    .map(|l| l.meta.row_count as usize)
+                    .max()
+                    .unwrap_or(0),
             )
         };
+        let timings = self.canvas.read(cx).timings();
 
         div()
             .id("myplot-root")
@@ -762,7 +477,9 @@ impl Render for MyPlotWorkbench {
             .text_xs()
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::handle_global_mouse_move))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_root_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_global_mouse_up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_root_middle_down))
             .child(self.render_top_toolbar(
                 p,
                 view_mode,
@@ -800,7 +517,8 @@ impl Render for MyPlotWorkbench {
                                 WorkspaceViewMode::Plot | WorkspaceViewMode::XyScatter => self
                                     .render_hero_plot_stage(
                                         p,
-                                        frame.clone(),
+                                        &viewport,
+                                        &legend,
                                         open_dd,
                                         selected_y_slot,
                                         cx,
@@ -810,11 +528,11 @@ impl Render for MyPlotWorkbench {
                             .child(self.render_dual_time_dock(p, x2_locked, has_stale, open_dd, cx))
                             .child(self.render_status_bar(
                                 p,
-                                &frame,
+                                &viewport,
                                 &selected_label,
                                 tool_mode,
                                 resident_mb,
-                                render_ms,
+                                &timings,
                                 status_toast.as_deref(),
                                 last_error.as_deref(),
                             )),
@@ -1323,6 +1041,7 @@ impl MyPlotWorkbench {
                                             .text_color(p.on_primary)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let mut st = this.state.lock().unwrap();
+                                                st.set_clean_target_source(src_idx);
                                                 let mut newly_added_slot = None;
                                                 if let Some(ent) =
                                                     st.session.sources.get_mut(src_idx)
@@ -1382,6 +1101,7 @@ impl MyPlotWorkbench {
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let mut st = this.state.lock().unwrap();
+                                                st.set_clean_target_source(src_idx);
                                                 let key = SeriesKey::source(
                                                     sid_for_sel.clone(),
                                                     cid_for_sel.clone(),
@@ -1458,12 +1178,26 @@ impl MyPlotWorkbench {
                                     .gap(px(4.0))
                                     .flex_shrink_0()
                                     .when(is_cleaned, |el| {
+                                        // Clicking the badge opens the cleaning drawer and
+                                        // focuses THIS source, so "已洗" and the chain always match.
+                                        let bid = SharedString::from(format!(
+                                            "col-washed-{src_idx}-{col_id}"
+                                        ));
                                         el.child(
                                             div()
+                                                .id(bid)
                                                 .px(px(4.0))
                                                 .rounded(px(3.0))
                                                 .bg(p.emerald_soft)
                                                 .text_color(p.on_emerald_soft)
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(p.emerald))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut st = this.state.lock().unwrap();
+                                                    st.set_clean_target_source(src_idx);
+                                                    st.drawer_mode = Some(DrawerMode::Clean);
+                                                    cx.notify();
+                                                }))
                                                 .child("已洗"),
                                         )
                                     })
@@ -1578,6 +1312,9 @@ impl MyPlotWorkbench {
                                         {
                                             st.session.x2_active_source = Some(sid_for_x2.clone());
                                         }
+                                        // Clicking a source must also re-target the cleaning
+                                        // drawer, otherwise it keeps showing another source's chain.
+                                        st.set_clean_target_source(src_idx);
                                         cx.notify();
                                     }))
                                     .child(
@@ -1926,7 +1663,8 @@ impl MyPlotWorkbench {
     fn render_hero_plot_stage(
         &self,
         p: Palette,
-        frame: PlotFrame,
+        viewport: &myplot_viewport::ViewportState,
+        legend: &[crate::state::SeriesMetaLite],
         open_dd: Option<OpenDropdown>,
         selected_y_slot: Option<YAxisSlot>,
         cx: &mut Context<Self>,
@@ -1938,19 +1676,20 @@ impl MyPlotWorkbench {
             (a, b, c, d, e, f)
         };
 
-        let y1_ticks = nice_ticks(frame.viewport.y1.min, frame.viewport.y1.max, 6);
-        let y2_ticks = nice_ticks(frame.viewport.y2.min, frame.viewport.y2.max, 6);
+        let y1_ticks = nice_ticks(viewport.y1.min, viewport.y1.max, 6);
+        let y2_ticks = nice_ticks(viewport.y2.min, viewport.y2.max, 6);
 
-        let x_span = frame.viewport.x_span_ms();
+        let x_span = viewport.x_span_ms();
         let x_ticks: Vec<String> = (0..7)
-            .map(|i| format_epoch_ms_hms(frame.viewport.x_start_ms + (x_span * i) / 6))
+            .map(|i| format_epoch_ms_hms(viewport.x_start_ms + (x_span * i) / 6))
             .collect();
 
         // Top-center floating legend pills
         let mut legend_items = Vec::new();
-        for (idx, s) in frame.series.iter().enumerate() {
+        for (idx, s) in legend.iter().enumerate() {
             let key_clone = s.key.clone();
             let y_slot = s.y_axis;
+            let series_color = hex_to_hsla(&s.color_hex);
             let lid = SharedString::from(format!("legend-{idx}"));
             legend_items.push(
                 div()
@@ -1985,7 +1724,7 @@ impl MyPlotWorkbench {
                         }
                         cx.notify();
                     }))
-                    .child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(s.color))
+                    .child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(series_color))
                     .child(div().text_color(p.on_surface).child(s.legend_label.clone()))
                     .child(
                         div()
@@ -2006,81 +1745,33 @@ impl MyPlotWorkbench {
             );
         }
 
-        // Crosshair floating inspector card
-        let inspector_card = frame.hover_x_norm.and_then(|hx| {
-            let any_hit = frame.series.iter().find_map(|s| s.crosshair_value);
-            let (row_idx, t_ms, _) = any_hit?;
-            let rows: Vec<_> = frame
-                .series
-                .iter()
-                .filter_map(|s| {
-                    let (_, _, v) = s.crosshair_value?;
-                    let unit_suffix = s
-                        .unit
-                        .as_deref()
-                        .map(|u| format!(" {u}"))
-                        .unwrap_or_default();
-                    Some(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_color(p.on_surface_muted)
-                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(s.color))
-                                    .child(s.short_label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(p.on_surface)
-                                    .child(format!("{v:.3}{unit_suffix}")),
-                            ),
-                    )
-                })
-                .collect();
-            if rows.is_empty() {
-                return None;
-            }
-            let place_right = hx < 0.72;
-            Some(
-                div()
-                    .absolute()
-                    .top(px(44.0))
-                    .when(place_right, |el| el.right(px(16.0)))
-                    .when(!place_right, |el| el.left(px(16.0)))
-                    .w(px(220.0))
-                    .rounded(px(6.0))
-                    .bg(with_alpha(p.surface, 0.92))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .pb(px(4.0))
-                            .border_b_1()
-                            .border_color(p.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_color(p.on_surface)
-                            .child(format!("t = {}", format_epoch_ms_hms_tenth(t_ms)))
-                            .child(div().text_color(p.on_surface_muted).child(format!("#{row_idx}"))),
-                    )
-                    .children(rows),
-            )
+        // (The crosshair + floating readout card are painted by the canvas entity itself, so
+        // hovering never re-renders this workbench tree.)
+
+        // Box-selection floating action bar (instant stats + zoom / pin / record / clear).
+        let box_overlay_info = {
+            let st = self.state.lock().unwrap();
+            st.box_overlay.map(|ov| {
+                let nx0 = st.viewport.time_to_norm_x(ov.window.t_start_ms);
+                let nx1 = st.viewport.time_to_norm_x(ov.window.t_end_ms);
+                (ov, nx0, nx1)
+            })
+        };
+        let plot_w_px: f32 = self.canvas.read(cx).plot_bounds().size.width.into();
+        let box_overlay_bar = box_overlay_info.map(|(ov, nx0, nx1)| {
+            let bar_w = 300.0_f32;
+            let max_left = (plot_w_px - bar_w - 6.0).max(4.0);
+            let left_px = if plot_w_px > 1.0 {
+                ((nx0 as f32) * plot_w_px).clamp(4.0, max_left)
+            } else {
+                4.0
+            };
+            let _ = nx1;
+            self.render_box_selection_overlay(p, ov, left_px, bar_w, cx)
+                .into_any_element()
         });
 
-        let plot_bounds_ref = self.last_plot_bounds.clone();
-        let frame_for_canvas = frame.clone();
-        let no_curves_checked = frame.series.is_empty();
+        let no_curves_checked = legend.is_empty();
 
         let axis_popover_kind = match open_dd {
             Some(OpenDropdown::Y1Axis) => Some(OpenDropdown::Y1Axis),
@@ -2242,23 +1933,10 @@ impl MyPlotWorkbench {
                             .border_color(p.border)
                             .bg(p.canvas)
                             .overflow_hidden()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(Self::handle_plot_mouse_down),
-                            )
-                            .on_scroll(cx.listener(Self::handle_plot_scroll))
-                            .child(
-                                canvas(
-                                    move |bounds, _window, _cx| {
-                                        plot_bounds_ref.set(bounds);
-                                        bounds
-                                    },
-                                    move |bounds, _, window, _cx| {
-                                        paint_scientific_plot(bounds, &frame_for_canvas, window);
-                                    },
-                                )
-                                .size_full(),
-                            )
+                            // The plot itself is a separate entity: it owns panning, box
+                            // selection, hit-testing, hover and the crosshair readout, and it
+                            // caches its tessellated curve Paths.
+                            .child(self.canvas.clone())
                             .when(no_curves_checked, |el| {
                                 el.child(
                                     div()
@@ -2280,7 +1958,7 @@ impl MyPlotWorkbench {
                                         ),
                                 )
                             })
-                            .when_some(inspector_card, |el, card| el.child(card)),
+                            .when_some(box_overlay_bar, |el, bar| el.child(bar)),
                     )
                     // Right Y2 Axis Gutter (direct drag & wheel zoom ONLY Y2!)
                     .child(
@@ -2461,6 +2139,149 @@ impl MyPlotWorkbench {
             .when_some(axis_popover_kind, |el, pop| {
                 el.child(self.render_axis_dropdown_popover(p, pop, cx))
             })
+    }
+
+    /// Micro floating action bar rendered just above a box-selected range:
+    /// instant Δt / mean / Min / Max of the visible curves plus zoom, pin, record-segment, clear.
+    fn render_box_selection_overlay(
+        &self,
+        p: Palette,
+        ov: crate::state::BoxSelectionOverlay,
+        left_px: f32,
+        bar_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let win = ov.window;
+        let stat_line = match ov.stats {
+            Some(st) => format!(
+                "Δt {}   ·   均值 {:.3}",
+                crate::state::format_duration_ms(st.duration_ms),
+                st.mean
+            ),
+            None => format!("Δt {}", crate::state::format_duration_ms(win.duration_ms())),
+        };
+        let range_line = match ov.stats {
+            Some(st) => format!(
+                "Min {:.3}  ·  Max {:.3}  ·  {} 条曲线 / {} 点",
+                st.min, st.max, st.series_count, st.point_count
+            ),
+            None => "区间内暂无可统计的可见曲线".to_string(),
+        };
+        let span_line = format!(
+            "{} — {}",
+            format_epoch_ms_hms(win.t_start_ms),
+            format_epoch_ms_hms(win.t_end_ms)
+        );
+
+        div()
+            .id("box-select-overlay")
+            .absolute()
+            .top(px(52.0))
+            .left(px(left_px))
+            .w(px(bar_w))
+            .rounded(px(6.0))
+            .bg(with_alpha(p.surface, 0.96))
+            .border_1()
+            .border_color(if ov.pinned { p.emerald } else { p.primary })
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            // Stop clicks inside the bar from reaching the canvas (no accidental re-selection).
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().w(px(8.0)).h(px(2.0)).rounded_full().bg(p.primary))
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(p.on_surface)
+                                    .child(if ov.pinned {
+                                        "📌 计算区间已锁定"
+                                    } else {
+                                        "框选区间"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("box-sel-clear")
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(p.on_surface_muted)
+                            .hover(|s| s.text_color(p.rose))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.lock().unwrap().clear_selection();
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(p.on_surface_muted)
+                    .font_family("JetBrains Mono")
+                    .child(span_line),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .text_color(p.on_surface)
+                    .font_family("JetBrains Mono")
+                    .child(stat_line)
+                    .child(div().text_color(p.on_surface_muted).child(range_line)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(step_btn(
+                        "box-sel-zoom",
+                        "🔍 放大至此区间",
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.lock().unwrap().zoom_to_window(win);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(step_btn(
+                        "box-sel-pin",
+                        "📌 设为计算区间",
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.lock().unwrap().pin_work_window(win);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(step_btn(
+                        "box-sel-segment",
+                        "＋ 记为接料分段",
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.lock().unwrap().add_window_as_segment(win);
+                            cx.notify();
+                        }),
+                    )),
+            )
     }
 
     /// Y1 / Y2 axis popover: lets user switch WHICH checked parameters (ONLY checked ones!) bind to Y1/Y2 + P1~P99 scaling!
@@ -2721,6 +2542,14 @@ impl MyPlotWorkbench {
             })
     }
 
+    /// Bottom dock.
+    ///
+    /// * `sources.len() <= 1` → ONLY the `X1 基准` ruler is rendered (no X2 row, no lock
+    ///   controls) so the freed height goes back to the canvas.
+    /// * `sources.len() >= 2` → `X1 基准` row + ONE active alignment track that edits the
+    ///   `offset_ms` of the currently selected non-baseline source, switchable through the
+    ///   source capsules (every source keeps its own independent offset). The micro-adjust
+    ///   button cluster shrinks and wraps, so `-1s / -0.1s` are never clipped in a narrow window.
     fn render_dual_time_dock(
         &self,
         p: Palette,
@@ -2729,36 +2558,53 @@ impl MyPlotWorkbench {
         open_dd: Option<OpenDropdown>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let st = self.state.lock().unwrap();
-        let all_sources: Vec<(SourceId, String)> = st
-            .session
-            .sources
-            .iter()
-            .map(|s| (s.source_id.clone(), s.display_name.clone()))
-            .collect();
-        let x1_id = st.session.x1_baseline_source.clone();
-        let x2_id = st.session.x2_active_source.clone();
+        let sources: Vec<(SourceId, String, String)> = {
+            let st = self.state.lock().unwrap();
+            st.session
+                .sources
+                .iter()
+                .map(|s| {
+                    (
+                        s.source_id.clone(),
+                        s.display_name.clone(),
+                        s.segment_badge(),
+                    )
+                })
+                .collect()
+        };
+        let multi_source = sources.len() >= 2;
 
-        let x1_name = x1_id
-            .as_ref()
-            .and_then(|id| all_sources.iter().find(|(sid, _)| sid == id))
-            .map(|(_, n)| n.clone())
-            .unwrap_or_else(|| "无基准源".into());
+        let (x1_id, x2_id, x1_label, x2_offset_ms, x1_meta, vp_start, vp_end, vp_span) = {
+            let st = self.state.lock().unwrap();
+            let x1_id = st.session.x1_baseline_source.clone();
+            let x2_id = st.session.x2_active_source.clone();
 
-        let (x2_name, x2_offset_ms) = x2_id
-            .as_ref()
-            .and_then(|id| st.session.sources.iter().find(|s| &s.source_id == id))
-            .map(|s| (s.display_name.clone(), s.offset_ms))
-            .unwrap_or_else(|| ("无对齐源".into(), 0));
-
-        let x1_meta = x1_id
-            .as_ref()
-            .and_then(|id| st.loaded.iter().find(|l| &l.meta.source_id == id))
-            .map(|l| (l.meta.t_min_ms, l.meta.t_max_ms));
-
-        let vp_start = st.viewport.x_start_ms;
-        let vp_end = st.viewport.x_end_ms;
-        let vp_span = st.viewport.x_span_ms();
+            let name_of = |sid: Option<&SourceId>| -> String {
+                sid.and_then(|id| sources.iter().find(|(s, _, _)| s == id))
+                    .map(|(_, n, badge)| format!("{n}{badge}"))
+                    .unwrap_or_else(|| "无基准源".into())
+            };
+            let x1_label = name_of(x1_id.as_ref());
+            let x2_offset_ms = x2_id
+                .as_ref()
+                .and_then(|id| st.session.sources.iter().find(|s| &s.source_id == id))
+                .map(|s| s.offset_ms)
+                .unwrap_or(0);
+            let x1_meta = x1_id
+                .as_ref()
+                .and_then(|id| st.loaded.iter().find(|l| &l.meta.source_id == id))
+                .map(|l| (l.meta.t_min_ms, l.meta.t_max_ms));
+            (
+                x1_id,
+                x2_id,
+                x1_label,
+                x2_offset_ms,
+                x1_meta,
+                st.viewport.x_start_ms,
+                st.viewport.x_end_ms,
+                st.viewport.x_span_ms(),
+            )
+        };
 
         let (total_span_text, bracket) = if let Some((tmin, tmax)) = x1_meta {
             let full = (tmax - tmin).max(1) as f64;
@@ -2785,9 +2631,50 @@ impl MyPlotWorkbench {
         let x2_labels: Vec<String> = (0..5)
             .map(|i| format_epoch_ms_hms(vp_start + (vp_span * i) / 4 - x2_offset_ms))
             .collect();
-        drop(st);
 
         let x2_bounds_ref = self.last_x2_bounds.clone();
+
+        // Source capsules of every NON-baseline source (one click switches the active X2 track).
+        let pills: Vec<_> = sources
+            .iter()
+            .filter(|(sid, _, _)| Some(sid) != x1_id.as_ref())
+            .enumerate()
+            .map(|(i, (sid, name, badge))| {
+                let sid_c = sid.clone();
+                let active = x2_id.as_ref() == Some(sid);
+                let offset_of_source = {
+                    let st = self.state.lock().unwrap();
+                    st.session
+                        .sources
+                        .iter()
+                        .find(|s| &s.source_id == sid)
+                        .map(|s| s.offset_ms)
+                        .unwrap_or(0)
+                };
+                let off_text = format_offset_ms(offset_of_source);
+                let pid = SharedString::from(format!("dock-x2-pill-{i}"));
+                div()
+                    .id(pid)
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(if active { p.amber_soft } else { p.canvas })
+                    .border_1()
+                    .border_color(if active { p.amber } else { p.border })
+                    .text_color(if active { p.on_amber_soft } else { p.on_surface_muted })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(p.amber))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .lock()
+                            .unwrap()
+                            .set_x2_active_source(sid_c.clone());
+                        cx.notify();
+                    }))
+                    .child(format!("{name}{badge} · {off_text}"))
+            })
+            .collect();
 
         div()
             .bg(p.surface)
@@ -2799,75 +2686,50 @@ impl MyPlotWorkbench {
             .flex_col()
             .gap(px(6.0))
             .flex_shrink_0()
+            .min_w_0()
             .relative()
-            // Floating source picker menu for X1 or X2
-            .when(
-                matches!(
-                    open_dd,
-                    Some(OpenDropdown::X1Source) | Some(OpenDropdown::X2Source)
-                ),
-                |el| {
-                    let is_x1_menu = open_dd == Some(OpenDropdown::X1Source);
-                    el.child(
-                        div()
-                            .rounded(px(4.0))
-                            .bg(p.canvas)
-                            .border_1()
-                            .border_color(if is_x1_menu { p.primary } else { p.amber })
-                            .p(px(4.0))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .text_color(p.on_surface_muted)
-                                    .child(if is_x1_menu {
-                                        "选择 X1 基准源:"
-                                    } else {
-                                        "选择 X2 对齐源:"
-                                    }),
-                            )
-                            .children(all_sources.iter().enumerate().map(|(i, (sid, name))| {
-                                let sid_c = sid.clone();
-                                let sel = if is_x1_menu {
-                                    x1_id.as_ref() == Some(sid)
-                                } else {
-                                    x2_id.as_ref() == Some(sid)
-                                };
-                                let oid = SharedString::from(format!("dock-src-opt-{i}"));
-                                div()
-                                    .id(oid)
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(3.0))
-                                    .cursor_pointer()
-                                    .bg(if sel {
-                                        p.primary_soft
-                                    } else {
-                                        p.surface_elevated
-                                    })
-                                    .text_color(if sel {
-                                        p.on_primary_soft
-                                    } else {
-                                        p.on_surface
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut st = this.state.lock().unwrap();
-                                        if is_x1_menu {
-                                            st.session.x1_baseline_source = Some(sid_c.clone());
-                                        } else {
-                                            st.session.x2_active_source = Some(sid_c.clone());
-                                        }
-                                        st.open_dropdown = None;
-                                        cx.notify();
-                                    }))
-                                    .child(name.clone())
-                            })),
-                    )
-                },
-            )
+            // Floating X1 baseline picker menu (the X2 track is switched by its capsules).
+            .when(open_dd == Some(OpenDropdown::X1Source), |el| {
+                el.child(
+                    div()
+                        .rounded(px(4.0))
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(p.primary)
+                        .p(px(4.0))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .text_color(p.on_surface_muted)
+                                .child("选择 X1 基准源:"),
+                        )
+                        .children(sources.iter().enumerate().map(|(i, (sid, name, badge))| {
+                            let sid_c = sid.clone();
+                            let sel = x1_id.as_ref() == Some(sid);
+                            let oid = SharedString::from(format!("dock-src-opt-{i}"));
+                            div()
+                                .id(oid)
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .bg(if sel { p.primary_soft } else { p.surface_elevated })
+                                .text_color(if sel { p.on_primary_soft } else { p.on_surface })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut st = this.state.lock().unwrap();
+                                    st.set_x1_baseline_source(sid_c.clone());
+                                    st.open_dropdown = None;
+                                    cx.notify();
+                                }))
+                                .child(format!("{name}{badge}"))
+                        })),
+                )
+            })
             // Stale snapshot recovery banner
             .when(has_stale, |el| {
                 el.child(
@@ -2881,6 +2743,7 @@ impl MyPlotWorkbench {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .text_color(p.on_amber_soft)
@@ -2889,6 +2752,7 @@ impl MyPlotWorkbench {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(step_btn(
@@ -2918,20 +2782,22 @@ impl MyPlotWorkbench {
                         ),
                 )
             })
-            // Top Row: X1 基准
+            // Top Row: X1 基准 (ALWAYS rendered, definite height so `.h_full()` canvas resolves)
             .child(
                 div()
                     .h(px(24.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .min_w_0()
                     .child(
                         div()
-                            .w(px(176.0))
+                            .w(px(168.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .min_w_0()
                             .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(p.primary))
                             .child(div().text_color(p.on_primary_soft).child("X1 基准"))
                             .child(
@@ -2948,6 +2814,9 @@ impl MyPlotWorkbench {
                                     .overflow_hidden()
                                     .cursor_pointer()
                                     .text_color(p.on_surface)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let mut st = this.state.lock().unwrap();
                                         st.open_dropdown =
@@ -2958,7 +2827,7 @@ impl MyPlotWorkbench {
                                             };
                                         cx.notify();
                                     }))
-                                    .child(format!("{x1_name} ▾")),
+                                    .child(format!("{x1_label} ▾")),
                             ),
                     )
                     .child(
@@ -2995,263 +2864,284 @@ impl MyPlotWorkbench {
                     )
                     .child(
                         div()
-                            .w(px(230.0))
-                            .flex_shrink_0()
+                            .max_w(px(196.0))
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .justify_end()
                             .text_color(p.on_surface_muted)
                             .child(total_span_text),
                     ),
             )
-            // Bottom Row: X2 对齐
-            .child(
-                div()
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(176.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(if x2_locked {
-                                p.emerald
-                            } else {
-                                p.amber
-                            }))
-                            .child(
-                                div()
-                                    .text_color(if x2_locked {
-                                        p.on_emerald_soft
-                                    } else {
-                                        p.on_amber_soft
-                                    })
-                                    .child("X2 对齐"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-pick-x2")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.canvas)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .text_color(p.on_surface)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut st = this.state.lock().unwrap();
-                                        st.open_dropdown =
-                                            if st.open_dropdown == Some(OpenDropdown::X2Source) {
-                                                None
-                                            } else {
-                                                Some(OpenDropdown::X2Source)
-                                            };
-                                        cx.notify();
-                                    }))
-                                    .child(format!("{x2_name} ▾")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("x2-scrub-track")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .rounded(px(4.0))
-                            .bg(if x2_locked {
-                                p.emerald_soft
-                            } else {
-                                p.amber_soft
-                            })
-                            .border_1()
-                            .border_color(if x2_locked {
-                                with_alpha(p.emerald, 0.5)
-                            } else {
-                                with_alpha(p.amber, 0.65)
-                            })
-                            .relative()
-                            .overflow_hidden()
-                            .when(!x2_locked, |el| {
-                                el.cursor_ew_resize().on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                                        this.drag = Some(DragKind::X2Scrub {
-                                            last_x: ev.position.x,
-                                        });
-                                    }),
-                                )
-                            })
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        x2_bounds_ref.set(bounds);
-                                        bounds
-                                    },
-                                    move |bounds, _, window, _| {
-                                        paint_ruler_ticks(
-                                            bounds,
+            // Bottom: the single active X2 alignment track, ONLY when 2+ sources exist.
+            .when(multi_source, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .min_w_0()
+                        // Row A: active alignment source capsules (one click switches X2).
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
                                             if x2_locked { p.emerald } else { p.amber },
-                                            false,
-                                            None,
-                                            window,
-                                        );
-                                    },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(if x2_locked {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .child(if x2_locked {
+                                                    "X2 对齐（已锁定）"
+                                                } else {
+                                                    "X2 对齐"
+                                                }),
+                                        ),
                                 )
-                                .size_full(),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .pl(px(8.0))
-                                    .pr(px(88.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_color(if x2_locked {
-                                        p.on_emerald_soft
-                                    } else {
-                                        p.on_amber_soft
-                                    })
-                                    .children(x2_labels.into_iter().map(|s| div().child(s))),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(6.0))
-                                    .top(px(4.0))
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .bg(with_alpha(p.canvas, 0.9))
-                                    .border_1()
-                                    .border_color(if x2_locked {
-                                        with_alpha(p.emerald, 0.4)
-                                    } else {
-                                        with_alpha(p.amber, 0.4)
-                                    })
-                                    .text_color(if x2_locked {
-                                        p.on_emerald_soft
-                                    } else {
-                                        p.on_amber_soft
-                                    })
-                                    .child(if x2_locked {
-                                        "🔒 联动锁定"
-                                    } else {
-                                        "⇄ 拖动对齐"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(step_btn(
-                                "btn-align-start",
-                                "起点对齐",
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.lock().unwrap().align_x2_start_to_x1();
-                                    cx.notify();
+                                .children(pills)
+                                // No second picker button here: the capsules above ARE the
+                                // switcher (one click promotes a source to the X2 track).
+                                .when(x2_id.is_none(), |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .text_color(p.on_surface_muted)
+                                            .child("未选择对齐源 — 点击胶囊选择"),
+                                    )
                                 }),
-                            ))
-                            .child(step_btn(
-                                "btn-off-m1s",
-                                "-1s",
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.lock().unwrap().adjust_x2_offset_ms(-1000);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(step_btn(
-                                "btn-off-m01s",
-                                "-0.1",
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.lock().unwrap().adjust_x2_offset_ms(-100);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .min_w(px(54.0))
-                                    .flex()
-                                    .justify_center()
-                                    .text_color(if x2_locked {
-                                        p.on_emerald_soft
-                                    } else {
-                                        p.on_amber_soft
-                                    })
-                                    .child(format_offset_ms(x2_offset_ms)),
-                            )
-                            .child(step_btn(
-                                "btn-off-p01s",
-                                "+0.1",
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.lock().unwrap().adjust_x2_offset_ms(100);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(step_btn(
-                                "btn-off-p1s",
-                                "+1s",
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.lock().unwrap().adjust_x2_offset_ms(1000);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .id("btn-lock-x2")
-                                    .ml(px(2.0))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .bg(if x2_locked {
-                                        p.emerald_soft
-                                    } else {
-                                        p.amber_soft
-                                    })
-                                    .border_1()
-                                    .border_color(if x2_locked { p.emerald } else { p.amber })
-                                    .text_color(if x2_locked {
-                                        p.on_emerald_soft
-                                    } else {
-                                        p.on_amber_soft
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut st = this.state.lock().unwrap();
-                                        st.session.x2_locked = !st.session.x2_locked;
-                                        cx.notify();
-                                    }))
-                                    .child(if x2_locked { "🔒 已锁定" } else { "🔓 锁定" }),
-                            ),
-                    ),
-            )
+                        )
+                        // Row B: adjustable alignment track + compact micro-adjust cluster.
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id("x2-scrub-track")
+                                        .flex_1()
+                                        .min_w(px(72.0))
+                                        .h(px(24.0))
+                                        .rounded(px(4.0))
+                                        .bg(if x2_locked {
+                                            p.emerald_soft
+                                        } else {
+                                            p.amber_soft
+                                        })
+                                        .border_1()
+                                        .border_color(if x2_locked {
+                                            with_alpha(p.emerald, 0.5)
+                                        } else {
+                                            with_alpha(p.amber, 0.65)
+                                        })
+                                        .relative()
+                                        .overflow_hidden()
+                                        .when(!x2_locked, |el| {
+                                            el.cursor_ew_resize().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                                                    this.drag = Some(DragKind::X2Scrub {
+                                                        last_x: ev.position.x,
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    x2_bounds_ref.set(bounds);
+                                                    bounds
+                                                },
+                                                move |bounds, _, window, _| {
+                                                    paint_ruler_ticks(
+                                                        bounds,
+                                                        if x2_locked { p.emerald } else { p.amber },
+                                                        false,
+                                                        None,
+                                                        window,
+                                                    );
+                                                },
+                                            )
+                                            .size_full(),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .pl(px(8.0))
+                                                .pr(px(76.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_color(if x2_locked {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .children(
+                                                    x2_labels.into_iter().map(|s| div().child(s)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .right(px(6.0))
+                                                .top(px(3.0))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(with_alpha(p.canvas, 0.9))
+                                                .border_1()
+                                                .border_color(if x2_locked {
+                                                    with_alpha(p.emerald, 0.4)
+                                                } else {
+                                                    with_alpha(p.amber, 0.4)
+                                                })
+                                                .text_color(if x2_locked {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .child(if x2_locked {
+                                                    "🔒 联动"
+                                                } else {
+                                                    "⇄ 拖动"
+                                                }),
+                                        ),
+                                )
+                                // Adaptive micro-adjust cluster: shrinks AND wraps, so no button is clipped.
+                                .child(
+                                    div()
+                                        .flex_shrink(1.0)
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(3.0))
+                                        .child(compact_step_btn(
+                                            "btn-align-start",
+                                            "起点对齐",
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.lock().unwrap().align_x2_start_to_x1();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(compact_step_btn(
+                                            "btn-off-m1s",
+                                            "−1s",
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.lock().unwrap().adjust_x2_offset_ms(-1000);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(compact_step_btn(
+                                            "btn-off-m01s",
+                                            "−0.1",
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.lock().unwrap().adjust_x2_offset_ms(-100);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w(px(50.0))
+                                                .px(px(3.0))
+                                                .flex()
+                                                .justify_center()
+                                                .text_color(if x2_locked {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .child(format_offset_ms(x2_offset_ms)),
+                                        )
+                                        .child(compact_step_btn(
+                                            "btn-off-p01s",
+                                            "+0.1",
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.lock().unwrap().adjust_x2_offset_ms(100);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(compact_step_btn(
+                                            "btn-off-p1s",
+                                            "+1s",
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.lock().unwrap().adjust_x2_offset_ms(1000);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("btn-lock-x2")
+                                                .flex_shrink_0()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(if x2_locked {
+                                                    p.emerald_soft
+                                                } else {
+                                                    p.amber_soft
+                                                })
+                                                .border_1()
+                                                .border_color(if x2_locked {
+                                                    p.emerald
+                                                } else {
+                                                    p.amber
+                                                })
+                                                .text_color(if x2_locked {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let mut st = this.state.lock().unwrap();
+                                                    st.session.x2_locked = !st.session.x2_locked;
+                                                    cx.notify();
+                                                }))
+                                                .child(if x2_locked { "🔒 已锁定" } else { "🔓 锁定" }),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_status_bar(
         &self,
         p: Palette,
-        frame: &PlotFrame,
+        viewport: &myplot_viewport::ViewportState,
         selected_label: &str,
         tool_mode: PlotToolMode,
         resident_mb: f64,
-        render_ms: f64,
+        timings: &PlotTimings,
         status_toast: Option<&str>,
         last_error: Option<&str>,
     ) -> impl IntoElement {
@@ -3286,8 +3176,8 @@ impl MyPlotWorkbench {
                     .gap(px(10.0))
                     .child(format!(
                         "X1: {} — {}",
-                        format_epoch_ms_hms(frame.viewport.x_start_ms),
-                        format_epoch_ms_hms(frame.viewport.x_end_ms)
+                        format_epoch_ms_hms(viewport.x_start_ms),
+                        format_epoch_ms_hms(viewport.x_end_ms)
                     ))
                     .child(div().text_color(p.on_surface_subtle).child("|"))
                     .child(
@@ -3320,7 +3210,13 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .text_color(p.on_surface)
-                            .child(format!("{render_ms:.2} ms · M4")),
+                            // Real per-stage costs measured by the canvas paint pass.
+                            .child(format!(
+                                "M4 {:.2} · Path {:.2} · Paint {:.2} ms",
+                                timings.m4(),
+                                timings.path(),
+                                timings.paint()
+                            )),
                     ),
             )
     }
@@ -3570,11 +3466,25 @@ impl MyPlotWorkbench {
     }
 
     fn render_import_preview_modal(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = self.state.lock().unwrap();
-        let Some(modal) = st.import_modal.clone() else {
-            return div().into_any_element();
+        let (modal, sources) = {
+            let st = self.state.lock().unwrap();
+            let Some(modal) = st.import_modal.clone() else {
+                return div().into_any_element();
+            };
+            let sources: Vec<(SourceId, String, String)> = st
+                .session
+                .sources
+                .iter()
+                .map(|s| {
+                    (
+                        s.source_id.clone(),
+                        s.display_name.clone(),
+                        s.segment_badge(),
+                    )
+                })
+                .collect();
+            (modal, sources)
         };
-        drop(st);
 
         let fname = modal
             .preview
@@ -3583,6 +3493,83 @@ impl MyPlotWorkbench {
             .and_then(|s| s.to_str())
             .unwrap_or("file")
             .to_string();
+
+        // ---- Import mode decision (Append vs independent Align source) ----
+        let append_active = modal.mode.is_append();
+        let append_target = modal.mode.append_target().cloned();
+        let recommended = modal.has_recommendation();
+        let best_candidate = modal.best_candidate().cloned();
+        let append_click_target = best_candidate
+            .as_ref()
+            .map(|c| c.source_id.clone())
+            .or_else(|| sources.first().map(|(sid, _, _)| sid.clone()));
+        let append_detail = modal
+            .selected_candidate()
+            .or_else(|| modal.best_candidate())
+            .map(|c| {
+                (
+                    c.overlap_ratio,
+                    c.time_disjoint,
+                    c.recommended,
+                    c.source_idx,
+                )
+            });
+        let sample_range_text = modal
+            .append_sample_range_ms
+            .map(|(lo, hi)| format!("预检采样区间 {} → {}", format_epoch_ms_hms(lo), format_epoch_ms_hms(hi)));
+        let target_name = append_target
+            .as_ref()
+            .and_then(|sid| sources.iter().find(|(s, _, _)| s == sid))
+            .map(|(_, n, badge)| format!("{n}{badge}"))
+            .unwrap_or_else(|| "已有数据源".to_string());
+        let target_label = target_name.clone();
+
+        let target_pills: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, (sid, name, badge))| {
+                let cand = modal.append_candidates.iter().find(|c| &c.source_id == sid);
+                let ratio_text = cand
+                    .map(|c| format!("{:.0}%", c.overlap_ratio * 100.0))
+                    .unwrap_or_else(|| "—".to_string());
+                let rec = cand.is_some_and(|c| c.recommended);
+                let active = append_target.as_ref() == Some(sid);
+                let sid_c = sid.clone();
+                let pid = SharedString::from(format!("imp-append-target-{i}"));
+                div()
+                    .id(pid)
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(if active { p.amber_soft } else { p.canvas })
+                    .border_1()
+                    .border_color(if active {
+                        p.amber
+                    } else if rec {
+                        with_alpha(p.amber, 0.65)
+                    } else {
+                        p.border
+                    })
+                    .text_color(if active {
+                        p.on_amber_soft
+                    } else {
+                        p.on_surface_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.lock().unwrap().set_import_mode(
+                            ImportMode::AppendToSource {
+                                target_source_id: sid_c.clone(),
+                            },
+                        );
+                        cx.notify();
+                    }))
+                    .child(format!(
+                        "{name}{badge} · 列名 {ratio_text}{}",
+                        if rec { " ★" } else { "" }
+                    ))
+            })
+            .collect();
 
         let sheet_pills: Vec<_> = modal
             .preview
@@ -3628,7 +3615,7 @@ impl MyPlotWorkbench {
             .preview
             .sample_rows
             .iter()
-            .take(12)
+            .take(10)
             .enumerate()
             .map(|(r_i, row)| {
                 let is_hdr = r_i == modal.header_row;
@@ -3665,6 +3652,8 @@ impl MyPlotWorkbench {
             })
             .collect();
 
+        let confirm_click_target = append_click_target.clone();
+
         div()
             .absolute()
             .inset_0()
@@ -3674,8 +3663,8 @@ impl MyPlotWorkbench {
             .justify_center()
             .child(
                 div()
-                    .w(px(740.0))
-                    .max_h(px(560.0))
+                    .w(px(760.0))
+                    .max_h(px(700.0))
                     .rounded(px(8.0))
                     .bg(p.surface)
                     .border_1()
@@ -3683,7 +3672,7 @@ impl MyPlotWorkbench {
                     .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(9.0))
                     .child(
                         div()
                             .flex()
@@ -3721,6 +3710,7 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(14.0))
                             .child(
@@ -3729,7 +3719,7 @@ impl MyPlotWorkbench {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(format!("表头行: R{}", modal.header_row + 1))
-                                    .child(step_btn(
+                                    .child(compact_step_btn(
                                         "imp-hdr-m",
                                         "-",
                                         p,
@@ -3739,10 +3729,14 @@ impl MyPlotWorkbench {
                                             {
                                                 m.header_row = m.header_row.saturating_sub(1);
                                             }
+                                            this.state
+                                                .lock()
+                                                .unwrap()
+                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(step_btn(
+                                    .child(compact_step_btn(
                                         "imp-hdr-p",
                                         "+",
                                         p,
@@ -3752,6 +3746,10 @@ impl MyPlotWorkbench {
                                             {
                                                 m.header_row = (m.header_row + 1).min(48);
                                             }
+                                            this.state
+                                                .lock()
+                                                .unwrap()
+                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     )),
@@ -3762,7 +3760,7 @@ impl MyPlotWorkbench {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(format!("时间列: C{}", modal.time_col + 1))
-                                    .child(step_btn(
+                                    .child(compact_step_btn(
                                         "imp-tcol-m",
                                         "-",
                                         p,
@@ -3772,10 +3770,14 @@ impl MyPlotWorkbench {
                                             {
                                                 m.time_col = m.time_col.saturating_sub(1);
                                             }
+                                            this.state
+                                                .lock()
+                                                .unwrap()
+                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(step_btn(
+                                    .child(compact_step_btn(
                                         "imp-tcol-p",
                                         "+",
                                         p,
@@ -3785,14 +3787,216 @@ impl MyPlotWorkbench {
                                             {
                                                 m.time_col += 1;
                                             }
+                                            this.state
+                                                .lock()
+                                                .unwrap()
+                                                .refresh_import_append_candidate();
                                             cx.notify();
                                         }),
                                     )),
                             ),
                     )
+                    // ==== Import mode: new independent Source vs Append (same-device segments) ====
+                    .child(
+                        div()
+                            .rounded(px(6.0))
+                            .bg(p.surface_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(p.on_surface)
+                                    .child("导入方式（决定时间轴结构）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("imp-mode-new")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(if append_active {
+                                                p.canvas
+                                            } else {
+                                                p.primary_soft
+                                            })
+                                            .border_1()
+                                            .border_color(if append_active {
+                                                p.border
+                                            } else {
+                                                p.primary
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state
+                                                    .lock()
+                                                    .unwrap()
+                                                    .set_import_mode(ImportMode::NewSource);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_color(if append_active {
+                                                        p.on_surface
+                                                    } else {
+                                                        p.on_primary_soft
+                                                    })
+                                                    .child("① 作为新数据源导入"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(p.on_surface_muted)
+                                                    .child("独立时间轴 · 可与其它源对比 / 对齐（X1 + X2）"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("imp-mode-append")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(if append_active {
+                                                p.amber_soft
+                                            } else if recommended {
+                                                with_alpha(p.amber, 0.10)
+                                            } else {
+                                                p.canvas
+                                            })
+                                            .border_1()
+                                            .border_color(if append_active {
+                                                p.amber
+                                            } else if recommended {
+                                                with_alpha(p.amber, 0.7)
+                                            } else {
+                                                p.border
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .when(recommended, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(p.amber)
+                                                        .text_color(p.on_amber)
+                                                        .font_semibold()
+                                                        .child("★ 推荐 · 检测到同设备分段"),
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(sid) = confirm_click_target.clone() {
+                                                    this.state.lock().unwrap().set_import_mode(
+                                                        ImportMode::AppendToSource {
+                                                            target_source_id: sid,
+                                                        },
+                                                    );
+                                                } else {
+                                                    this.state.lock().unwrap().last_error = Some(
+                                                        "追加拼接需要先导入至少 1 个数据源".into(),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_color(if append_active {
+                                                        p.on_amber_soft
+                                                    } else {
+                                                        p.on_surface
+                                                    })
+                                                    .child("② 追加拼接到已有数据源（同设备分段）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(p.on_surface_muted)
+                                                    .child("共用同一条 X 轴 / 同一套列名与清洗流程 · 段间自然留白断线"),
+                                            ),
+                                    ),
+                            )
+                            .when_some(append_detail, |el, (ratio, disjoint, rec, _idx)| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(if disjoint {
+                                                    p.emerald_soft
+                                                } else {
+                                                    p.amber_soft
+                                                })
+                                                .text_color(if disjoint {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .child(format!(
+                                                    "列名重合 {:.0}%{}",
+                                                    ratio * 100.0,
+                                                    if disjoint {
+                                                        " · 时间区间不重叠 ✓"
+                                                    } else {
+                                                        " · 时间区间重叠"
+                                                    }
+                                                )),
+                                        )
+                                        .when(rec, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(p.on_emerald_soft)
+                                                    .child("可安全拼接为多段单源"),
+                                            )
+                                        })
+                                        .when_some(sample_range_text, |el, txt| {
+                                            el.child(
+                                                div()
+                                                    .text_color(p.on_surface_subtle)
+                                                    .child(txt),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(append_active && !target_pills.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_color(p.on_surface_muted)
+                                                .child("拼接到:"),
+                                        )
+                                        .children(target_pills),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
+                            .min_h(px(120.0))
                             .rounded(px(4.0))
                             .border_1()
                             .border_color(p.border)
@@ -3804,35 +4008,61 @@ impl MyPlotWorkbench {
                     .child(
                         div()
                             .flex()
-                            .justify_end()
+                            .items_center()
+                            .justify_between()
                             .gap(px(8.0))
-                            .child(step_btn(
-                                "imp-cancel",
-                                "取消",
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.lock().unwrap().import_modal = None;
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
                                 div()
-                                    .id("imp-confirm")
-                                    .px(px(14.0))
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.primary)
-                                    .text_color(p.on_primary)
-                                    .font_semibold()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut st = this.state.lock().unwrap();
-                                        if let Err(e) = st.confirm_import_modal() {
-                                            st.last_error = Some(format!("流式导入失败: {e}"));
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("流式入库（按需勾选加载）"),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(p.on_surface_subtle)
+                                    .child(if append_active {
+                                        format!("追加后仍为单源单 X 轴：{target_label}")
+                                    } else {
+                                        "新数据源独立进入左侧列表与 X1/X2 对齐".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(step_btn(
+                                        "imp-cancel",
+                                        "取消",
+                                        p,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.state.lock().unwrap().import_modal = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("imp-confirm")
+                                            .px(px(14.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .bg(if append_active { p.amber } else { p.primary })
+                                            .text_color(if append_active {
+                                                p.on_amber
+                                            } else {
+                                                p.on_primary
+                                            })
+                                            .font_semibold()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut st = this.state.lock().unwrap();
+                                                if let Err(e) = st.confirm_import_modal() {
+                                                    st.last_error =
+                                                        Some(format!("流式导入失败: {e}"));
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if append_active {
+                                                format!("追加拼接到「{target_label}」")
+                                            } else {
+                                                "流式入库（按需勾选加载）".to_string()
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -3932,6 +4162,30 @@ pub fn step_btn(
         .px(px(6.0))
         .py(px(3.0))
         .rounded(px(4.0))
+        .bg(p.surface_elevated)
+        .border_1()
+        .border_color(p.border)
+        .text_color(p.on_surface_muted)
+        .cursor_pointer()
+        .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
+        .on_click(on_click)
+        .child(label)
+}
+
+/// Extra-compact button used by the bottom dock, so `-1s / -0.1` stay reachable
+/// even when the window is narrow (the cluster wraps instead of clipping).
+pub fn compact_step_btn(
+    id: &'static str,
+    label: &'static str,
+    p: Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
         .bg(p.surface_elevated)
         .border_1()
         .border_color(p.border)

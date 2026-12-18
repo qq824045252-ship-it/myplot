@@ -136,6 +136,32 @@ fn handle_ipc_request(state: &Arc<Mutex<WorkbenchState>>, req: IpcRequest) -> Ip
                 Err(e) => IpcResponse::err(id, e.to_string()),
             }
         }
+        IpcCommand::AppendSegment {
+            target_source_id,
+            options,
+        } => {
+            let mut st = state.lock().unwrap();
+            match st.append_segment_to_source(options, &target_source_id) {
+                Ok(()) => {
+                    let idx = st
+                        .session
+                        .sources
+                        .iter()
+                        .position(|s| s.source_id == target_source_id);
+                    match idx {
+                        Some(i) => IpcResponse::ok(
+                            id,
+                            IpcEvent::SourceImported {
+                                meta: st.loaded[i].meta.clone(),
+                                cache_hit: false,
+                            },
+                        ),
+                        None => IpcResponse::err(id, "target source vanished".to_string()),
+                    }
+                }
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
         IpcCommand::SetOffset {
             source_id,
             offset_ms,

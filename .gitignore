@@ -2,3 +2,4 @@
 Cargo.lock
 *.tmp
 .DS_Store
+/generated

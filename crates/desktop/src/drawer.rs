@@ -9,7 +9,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use myplot_contract::*;
@@ -50,8 +50,12 @@ pub fn render_dropdown_field(
                 .gap(px(6.0))
                 .cursor_pointer()
                 .hover(|s| s.border_color(p.border_strong))
+                // Keep the dropdown open when its own trigger is pressed (the root handler
+                // otherwise collapses every open dropdown on any left press).
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut st = this.state.lock().unwrap();
+                    // Single slot => opening any dropdown automatically closes the previous one.
                     st.open_dropdown = if st.open_dropdown == Some(dropdown_kind) {
                         None
                     } else {
@@ -89,6 +93,10 @@ pub fn render_dropdown_field(
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    // The list scrolls itself ONLY: the wheel event never reaches the outer
+                    // `drawer-clean-scroll` / `drawer-calc-scroll` container.
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(options.into_iter().enumerate().map(|(i, (lbl, selected, cb))| {
                         let oid = SharedString::from(format!("{trigger_id}-opt-{i}"));
                         div()
@@ -370,6 +378,7 @@ impl MyPlotWorkbench {
                     .gap(px(6.0))
                     .cursor_pointer()
                     .hover(|s| s.border_color(p.border_strong))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         let mut st = this.state.lock().unwrap();
                         st.open_dropdown = if st.open_dropdown == Some(OpenDropdown::CleanColumns) {
@@ -404,6 +413,7 @@ impl MyPlotWorkbench {
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         // Quick multi-select bar
                         .child(
                             div()
@@ -464,6 +474,8 @@ impl MyPlotWorkbench {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
+                                // Scroll isolation: wheel inside the list must not scroll the drawer.
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .children(cols.iter().enumerate().map(|(i, (cid, lbl, _))| {
                                     let is_checked = selected_cols.contains(cid);
                                     let cid_c = cid.clone();
@@ -1028,6 +1040,55 @@ impl MyPlotWorkbench {
                     ),
             )
             .child(if step_cards.is_empty() {
+                // An empty chain is ambiguous on its own: another source may well be carrying
+                // enabled rules (that is exactly why its columns show "已洗"). Say so, and offer
+                // a one-click switch instead of leaving the two panels contradicting each other.
+                let other_cleaned = self.state.lock().unwrap().sources_with_enabled_cleaning();
+                let switch_rows: Vec<_> = other_cleaned
+                    .into_iter()
+                    .filter(|(i, _, _)| *i != src_idx)
+                    .map(|(i, name, n)| {
+                        let btn_id = SharedString::from(format!("clean-switch-src-{i}"));
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .py(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_color(p.on_surface)
+                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(p.emerald))
+                                    .child(name)
+                                    .child(
+                                        div()
+                                            .text_color(p.on_emerald_soft)
+                                            .child(format!("({n} 步生效)")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(btn_id)
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(p.emerald_soft)
+                                    .border_1()
+                                    .border_color(p.emerald)
+                                    .text_color(p.on_emerald_soft)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(p.emerald))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.lock().unwrap().set_clean_target_source(i);
+                                        cx.notify();
+                                    }))
+                                    .child("切换到此源"),
+                            )
+                    })
+                    .collect();
                 div()
                     .p(px(10.0))
                     .rounded(px(4.0))
@@ -1035,7 +1096,27 @@ impl MyPlotWorkbench {
                     .border_1()
                     .border_color(p.border)
                     .text_color(p.on_surface_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child("暂无清洗步骤，可在上方多选目标列并添加")
+                    .when(!switch_rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_color(p.on_surface_muted)
+                                        .child("其他数据源已有生效清洗规则（其列标着「已洗」）:"),
+                                )
+                                .children(switch_rows),
+                        )
+                    })
                     .into_any_element()
             } else {
                 div()
@@ -2035,6 +2116,7 @@ impl MyPlotWorkbench {
                         .id("corr-col-picker")
                         .max_h(px(150.0))
                         .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .rounded(px(4.0))
                         .bg(p.canvas)
                         .border_1()
@@ -2536,11 +2618,21 @@ fn render_calc_step_card(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(4.0))
                                 .rounded(px(3.0))
                                 .bg(p.primary_soft)
                                 .text_color(p.on_primary_soft)
                                 .child(format!("#{}", step.step_no)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .bg(p.surface_subtle)
+                                .text_color(p.on_surface_muted)
+                                .child(step.tab.label()),
                         )
                         .child(
                             div()

@@ -1,9 +1,12 @@
 pub mod csv_importer;
 pub mod detect;
+pub mod merge;
 pub mod parquet_importer;
 pub mod time_parse;
 pub mod writer;
 pub mod xlsx_importer;
+
+pub use merge::{merge_parquet_segments, read_parquet_column_names, SegmentMergeOutcome};
 
 use anyhow::{Context, Result, bail};
 use myplot_contract::{

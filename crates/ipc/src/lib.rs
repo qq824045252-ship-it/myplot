@@ -46,7 +46,12 @@ pub fn spawn_ipc_server_thread(
     std::thread::Builder::new()
         .name("myplot-ipc-server".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
+            // Multi-thread runtime is REQUIRED: handlers call Polars (`apply_cleaning_pipeline`,
+            // `execute_calc`), whose blocking bridges panic with "can call blocking only when
+            // running on the multi-threaded runtime" — that would poison the shared state mutex
+            // and take the UI down with it.
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
             {
