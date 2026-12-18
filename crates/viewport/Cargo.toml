@@ -1,0 +1,10 @@
+[package]
+name = "myplot-viewport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arrow-array.workspace = true
+myplot-contract.workspace = true
+parquet.workspace = true

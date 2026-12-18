@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/contract",
+    "crates/ingest",
+    "crates/engine",
+    "crates/viewport",
+    "crates/ipc",
+    "crates/cli",
+    "crates/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+blake3 = "1.8"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "6.0"
+
+# Ingest dependencies (no Polars in ingest to isolate compile times, except optional CSV streaming via arrow/csv or polars-free streaming parquet writer)
+zip = "2.2"
+quick-xml = "0.37"
+parquet = { version = "55", default-features = false, features = ["arrow", "zstd", "snap"] }
+arrow-array = "55"
+arrow-schema = "55"
+encoding_rs = "0.8"
+
+# Engine (ONLY crate depending on Polars)
+polars = { version = "0.55.2", default-features = false, features = ["lazy", "streaming", "parquet", "csv", "dtype-slim", "rolling_window", "rank", "abs", "round_series", "is_in", "temporal"] }
+
+# IPC & CLI
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
+clap = { version = "4.5", features = ["derive"] }
+
+# Desktop UI
+gpui-kit = "1.0.0"
+rfd = "0.15"
+
+# Internal crates
+myplot-contract = { path = "crates/contract" }
+myplot-ingest = { path = "crates/ingest" }
+myplot-engine = { path = "crates/engine" }
+myplot-viewport = { path = "crates/viewport" }
+myplot-ipc = { path = "crates/ipc" }

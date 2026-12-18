@@ -1,0 +1,19 @@
+[package]
+name = "myplot-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "myplot-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+myplot-contract.workspace = true
+myplot-engine.workspace = true
+myplot-ingest.workspace = true
+myplot-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
