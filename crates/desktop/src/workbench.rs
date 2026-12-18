@@ -1,5 +1,5 @@
 use crate::plot_canvas::{CanvasEvent, PlotCanvasView, PlotTimings, paint_ruler_ticks};
-use crate::state::{DrawerMode, OpenDropdown, WorkbenchState};
+use crate::state::{DrawerMode, OpenDropdown, SegmentChip, WorkbenchState};
 use crate::tokens::{Palette, hex_to_hsla, with_alpha};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::Sizable as _;
@@ -167,7 +167,7 @@ impl MyPlotWorkbench {
         let canvas = cx.new(|_cx| PlotCanvasView::new(state.clone()));
         let canvas_sub = cx.subscribe(&canvas, |_this, _, _ev: &CanvasEvent, cx| cx.notify());
 
-        Self {
+        let this = Self {
             state,
             filter_input,
             clean_subnormal_eps_input,
@@ -191,7 +191,40 @@ impl MyPlotWorkbench {
             drag: None,
             last_x2_bounds: Rc::new(Cell::new(Bounds::default())),
             canvas,
-        }
+        };
+        this.spawn_ipc_wake(cx);
+        this
+    }
+
+    /// Poll the IPC wake flag: an AI-issued mutation (import / offset / cleaning / calc) must
+    /// be on screen immediately, without the user having to move the mouse.
+    fn spawn_ipc_wake(&self, cx: &mut Context<Self>) {
+        let wake = self.state.lock().unwrap().ipc_wake.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(70))
+                    .await;
+                if !wake.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                wake.store(false, std::sync::atomic::Ordering::Relaxed);
+                if this.update(cx, |view, cx| view.wake_from_ipc(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Repaint everything after an external (IPC) mutation: the canvas rebuilds its geometry
+    /// because the scene revision changed, and the surrounding panes re-render.
+    fn wake_from_ipc(&mut self, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |view, cx| {
+            view.invalidate();
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn open_native_file_picker(&mut self, cx: &mut Context<Self>) {
@@ -204,6 +237,28 @@ impl MyPlotWorkbench {
             .pick_file()
         {
             self.state.lock().unwrap().open_import_preview(&path, None);
+            cx.notify();
+        }
+    }
+
+    /// Pick another recording and splice it onto `src_idx` (never merged into one Parquet).
+    fn attach_segment_dialog(&mut self, src_idx: usize, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("拼接到已有数据源 (.xlsx / .csv / .tsv / .txt / .parquet)")
+            .add_filter(
+                "MyPlot 支持的数据格式",
+                &["xlsx", "xlsm", "csv", "tsv", "txt", "log", "parquet", "pq"],
+            )
+            .pick_file()
+        {
+            let mut st = self.state.lock().unwrap();
+            match st.quick_attach_segment(src_idx, &path) {
+                Ok(_) => st.last_error = None,
+                Err(e) => {
+                    st.last_error = Some(format!("拼接失败: {e}"));
+                    st.status_message = None;
+                }
+            }
             cx.notify();
         }
     }
@@ -535,6 +590,7 @@ impl Render for MyPlotWorkbench {
                             .child(self.render_dual_time_dock(p, x2_locked, has_stale, open_dd, cx))
                             .child(self.render_status_bar(
                                 p,
+                                cx,
                                 &viewport,
                                 selected_label.as_deref(),
                                 resident_mb,
@@ -639,7 +695,7 @@ impl MyPlotWorkbench {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_native_file_picker(cx);
                                     }))
-                                    .child("+ 导入"),
+                                    .child("＋"),
                             ),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).bg(p.border))
@@ -656,7 +712,7 @@ impl MyPlotWorkbench {
                             .gap(px(2.0))
                             .child(seg_tab(
                                 "tab-view-plot",
-                                "曲线",
+                                "📈",
                                 view_mode == WorkspaceViewMode::Plot,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -666,7 +722,7 @@ impl MyPlotWorkbench {
                             ))
                             .child(seg_tab(
                                 "tab-view-table",
-                                "数据表",
+                                "▦",
                                 view_mode == WorkspaceViewMode::DataTable,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -697,7 +753,7 @@ impl MyPlotWorkbench {
                             .gap(px(2.0))
                             .child(seg_tab_primary(
                                 "tool-pan",
-                                "拖动平移",
+                                "✥",
                                 tool_mode == PlotToolMode::Pan,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -709,7 +765,7 @@ impl MyPlotWorkbench {
                             ))
                             .child(seg_tab_primary(
                                 "tool-box",
-                                "框选区间",
+                                "▭",
                                 tool_mode == PlotToolMode::BoxSelect,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -733,7 +789,7 @@ impl MyPlotWorkbench {
                             .gap(px(2.0))
                             .child(seg_tab(
                                 "wheel-xy",
-                                "滚轮: XY",
+                                "⊕",
                                 wheel_mode == WheelZoomMode::XY,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -743,7 +799,7 @@ impl MyPlotWorkbench {
                             ))
                             .child(seg_tab(
                                 "wheel-x",
-                                "仅 X",
+                                "↔",
                                 wheel_mode == WheelZoomMode::X,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -753,7 +809,7 @@ impl MyPlotWorkbench {
                             ))
                             .child(seg_tab(
                                 "wheel-y",
-                                "仅 Y",
+                                "↕",
                                 wheel_mode == WheelZoomMode::Y,
                                 p,
                                 cx.listener(|this, _, _, cx| {
@@ -780,7 +836,7 @@ impl MyPlotWorkbench {
                                 this.state.lock().unwrap().reset_viewport();
                                 cx.notify();
                             }))
-                            .child("↺ 复位"),
+                            .child("↺"),
                     ),
             )
             // Right group
@@ -829,7 +885,7 @@ impl MyPlotWorkbench {
                         div()
                             .id("btn-export")
                             .h(px(28.0))
-                            .px(px(10.0))
+                            .w(px(28.0))
                             .rounded(px(6.0))
                             .bg(p.surface_elevated)
                             .border_1()
@@ -837,38 +893,13 @@ impl MyPlotWorkbench {
                             .text_color(p.on_surface)
                             .flex()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.border_color(p.border_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.export_csv_dialog(cx);
                             }))
-                            .child("↓ 导出"),
-                    )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(p.border))
-                    .child(
-                        div()
-                            .id("btn-theme")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(6.0))
-                            .bg(p.surface_elevated)
-                            .border_1()
-                            .border_color(p.border)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(p.on_surface_muted)
-                            .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut st = this.state.lock().unwrap();
-                                st.session.theme = match st.session.theme {
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                    ThemeMode::Light => ThemeMode::Dark,
-                                };
-                                cx.notify();
-                            }))
-                            .child("◐"),
+                            .child("⤓"),
                     )
             )
     }
@@ -1325,6 +1356,31 @@ impl MyPlotWorkbench {
                                             })
                                             .child(badge_text),
                                     )
+                                    // Splice another recording onto THIS source (icon only).
+                                    .child({
+                                        let add_id =
+                                            SharedString::from(format!("src-add-seg-{src_idx}"));
+                                        div()
+                                            .id(add_id)
+                                            .w(px(18.0))
+                                            .h(px(16.0))
+                                            .rounded(px(3.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(p.surface_elevated)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_color(p.on_surface_muted)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.text_color(p.primary).border_color(p.primary)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.attach_segment_dialog(src_idx, cx);
+                                            }))
+                                            .child("＋")
+                                    })
                                     // Two-step safe close confirmation (prevents accidental clicks!)
                                     .child(if is_pending_close {
                                         div()
@@ -2542,10 +2598,12 @@ impl MyPlotWorkbench {
                 .and_then(|id| st.session.sources.iter().find(|s| &s.source_id == id))
                 .map(|s| s.offset_ms)
                 .unwrap_or(0);
+            // The X1 ruler spans the source's WHOLE strip (all spliced segments), not just
+            // its first recording.
             let x1_meta = x1_id
                 .as_ref()
-                .and_then(|id| st.loaded.iter().find(|l| &l.meta.source_id == id))
-                .map(|l| (l.meta.t_min_ms, l.meta.t_max_ms));
+                .and_then(|id| st.session.sources.iter().find(|s| &s.source_id == id))
+                .and_then(|s| s.plot_span());
             (
                 x1_id,
                 x2_id,
@@ -2583,6 +2641,27 @@ impl MyPlotWorkbench {
         let x2_labels: Vec<String> = (0..5)
             .map(|i| format_epoch_ms_hms(vp_start + (vp_span * i) / 4 - x2_offset_ms))
             .collect();
+
+        // A spliced source exposes its segments as one compact micro-adjust bar (first
+        // source that actually has 2+ recordings).
+        let segment_bar: Option<(usize, String, Vec<SegmentChip>, usize, bool)> = {
+            let st = self.state.lock().unwrap();
+            st.session
+                .sources
+                .iter()
+                .position(|s| s.is_multi_segment())
+                .map(|idx| {
+                    let chips = st.segment_chips(idx);
+                    let active = st.active_segment_idx.min(chips.len().saturating_sub(1));
+                    (
+                        idx,
+                        st.session.sources[idx].display_name.clone(),
+                        chips,
+                        active,
+                        st.segment_locked,
+                    )
+                })
+        };
 
         let x2_bounds_ref = self.last_x2_bounds.clone();
 
@@ -2826,6 +2905,182 @@ impl MyPlotWorkbench {
                             .child(total_span_text),
                     ),
             )
+            // Segment bar of a spliced source: switch / nudge / re-compact a recording.
+            .when(segment_bar.is_some(), |el| {
+                let (src_idx, src_name, chips, active, locked) = segment_bar.clone().unwrap();
+                let chip_count = chips.len();
+                let chip_ui: Vec<_> = chips
+                    .iter()
+                    .enumerate()
+                    .map(|(i, chip)| {
+                        let is_active = i == active;
+                        let id = SharedString::from(format!("btn-seg-chip-{i}"));
+                        div()
+                            .id(id)
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(if is_active { p.primary_soft } else { p.surface_elevated })
+                            .border_1()
+                            .border_color(if is_active { p.primary } else { p.border })
+                            .text_color(if is_active {
+                                p.on_primary_soft
+                            } else {
+                                p.on_surface_muted
+                            })
+                            .cursor_pointer()
+                            .child(format!("段{} {}", i + 1, chip.date_label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut st) = this.state.lock() {
+                                    st.active_segment_idx = i;
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
+                let offset_text = chips
+                    .get(active)
+                    .map(|c| format_offset_ms(c.offset_ms))
+                    .unwrap_or_default();
+                el.child(
+                    div()
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(168.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
+                                    with_alpha(p.primary, 0.55),
+                                ))
+                                .child(
+                                    div()
+                                        .text_color(p.on_primary_soft)
+                                        .child(format!("{chip_count} 段 · {src_name}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(chip_ui),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .min_w(px(52.0))
+                                .px(px(3.0))
+                                .flex()
+                                .justify_center()
+                                .text_color(p.on_surface)
+                                .child(offset_text),
+                        )
+                        .child(compact_step_btn(
+                            "btn-seg-m1s",
+                            "−1s",
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut st) = this.state.lock() {
+                                    if !st.segment_locked {
+                                        st.nudge_segment_offset(src_idx, active, -1000);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(compact_step_btn(
+                            "btn-seg-m01s",
+                            "−0.1",
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut st) = this.state.lock() {
+                                    if !st.segment_locked {
+                                        st.nudge_segment_offset(src_idx, active, -100);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(compact_step_btn(
+                            "btn-seg-p01s",
+                            "+0.1",
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut st) = this.state.lock() {
+                                    if !st.segment_locked {
+                                        st.nudge_segment_offset(src_idx, active, 100);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(compact_step_btn(
+                            "btn-seg-p1s",
+                            "+1s",
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut st) = this.state.lock() {
+                                    if !st.segment_locked {
+                                        st.nudge_segment_offset(src_idx, active, 1000);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(compact_step_btn(
+                            "btn-seg-compact",
+                            "⇥",
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut st) = this.state.lock() {
+                                    if !st.segment_locked {
+                                        let gap = st.segment_gap_ms();
+                                        st.recompact_source_segments(src_idx, gap);
+                                        st.reset_viewport();
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("btn-seg-lock")
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(if locked { p.emerald_soft } else { p.surface_elevated })
+                                .border_1()
+                                .border_color(if locked { p.emerald } else { p.border })
+                                .text_color(if locked {
+                                    p.on_emerald_soft
+                                } else {
+                                    p.on_surface_muted
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut st) = this.state.lock() {
+                                        st.segment_locked = !st.segment_locked;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if locked { "🔒" } else { "🔓" }),
+                        ),
+                )
+            })
             // Bottom: the single active X2 alignment track, ONLY when 2+ sources exist.
             .when(multi_source, |el| {
                 el.child(
@@ -2972,11 +3227,7 @@ impl MyPlotWorkbench {
                                                 } else {
                                                     p.on_amber_soft
                                                 })
-                                                .child(if x2_locked {
-                                                    "🔒 联动"
-                                                } else {
-                                                    "⇄ 拖动"
-                                                }),
+                                                .child(if x2_locked { "🔒" } else { "⇄" }),
                                         ),
                                 )
                                 // Adaptive micro-adjust cluster: shrinks AND wraps, so no button is clipped.
@@ -2991,7 +3242,7 @@ impl MyPlotWorkbench {
                                         .gap(px(3.0))
                                         .child(compact_step_btn(
                                             "btn-align-start",
-                                            "起点对齐",
+                                            "⇤",
                                             p,
                                             cx.listener(|this, _, _, cx| {
                                                 this.state.lock().unwrap().align_x2_start_to_x1();
@@ -3000,7 +3251,7 @@ impl MyPlotWorkbench {
                                         ))
                                         .child(compact_step_btn(
                                             "btn-stitch",
-                                            "首尾拼接",
+                                            "⇥",
                                             p,
                                             cx.listener(|this, _, _, cx| {
                                                 this.state
@@ -3089,7 +3340,7 @@ impl MyPlotWorkbench {
                                                     st.session.x2_locked = !st.session.x2_locked;
                                                     cx.notify();
                                                 }))
-                                                .child(if x2_locked { "🔒 已锁定" } else { "🔓 锁定" }),
+                                                .child(if x2_locked { "🔒" } else { "🔓" }),
                                         ),
                                 ),
                         ),
@@ -3101,6 +3352,7 @@ impl MyPlotWorkbench {
     fn render_status_bar(
         &self,
         p: Palette,
+        cx: &mut Context<Self>,
         viewport: &myplot_viewport::ViewportState,
         selected_label: Option<&str>,
         resident_mb: f64,
@@ -3135,6 +3387,37 @@ impl MyPlotWorkbench {
                     .items_center()
                     .gap(px(10.0))
                     .whitespace_nowrap()
+                    // Theme toggle lives at the bottom-left corner (the collapsed sidebar's
+                    // edge), out of the toolbar's way.
+                    .child(
+                        div()
+                            .id("btn-theme")
+                            .w(px(20.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(p.surface_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .text_color(p.on_surface_muted)
+                            .hover(|s| s.text_color(p.on_surface).border_color(p.border_strong))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut st = this.state.lock().unwrap();
+                                st.session.theme = match st.session.theme {
+                                    ThemeMode::Dark => ThemeMode::Light,
+                                    ThemeMode::Light => ThemeMode::Dark,
+                                };
+                                cx.notify();
+                            }))
+                            .child(if self.state.lock().unwrap().session.theme == ThemeMode::Dark {
+                                "◐"
+                            } else {
+                                "◑"
+                            }),
+                    )
                     .child(format!(
                         "X1: {} — {}",
                         format_epoch_ms_hms(viewport.x_start_ms),

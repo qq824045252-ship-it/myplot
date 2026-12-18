@@ -261,6 +261,20 @@ pub fn format_epoch_ms_hms(ms: i64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// Date part of an epoch-ms timestamp as `MM.DD` (same UTC-naive clock as the tick row).
+pub fn format_epoch_ms_md(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 }.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{m:02}.{d:02}")
+}
+
 /// Format epoch milliseconds with tenths `HH:MM:SS.d`.
 pub fn format_epoch_ms_hms_tenth(ms: i64) -> String {
     let tenth = ms.rem_euclid(1000) / 100;

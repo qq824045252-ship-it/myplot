@@ -4,7 +4,7 @@ use myplot_contract::{
     AppPaths, CalcInput, CalcMetric, CalcRequest, CalcResult, CorrelationMethod,
     CorrelationRequest, CumCompareRequest, CumMeasureMode, DerivedLayerMeta, DerivedRunId,
     DeviationRequest, MetricTone, PolyDegree, SegmentComparisonRow, SeriesKey, SourceId,
-    TempCompMode, TempCompRequest, TimeWindow, YAxisSlot,
+    StabilityRequest, TempCompMode, TempCompRequest, TimeWindow, YAxisSlot,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,6 +23,35 @@ pub struct SourceRuntimeInfo {
     pub active_parquet: PathBuf,
     pub offset_ms: i64,
     pub median_dt_ms: i64,
+    /// Recordings of this logical source. Empty means "just `active_parquet`".
+    pub segments: Vec<SegmentRuntime>,
+}
+
+/// One spliced recording as the engine sees it: its own Parquet, its own shift onto the
+/// strip, and the column names it actually carries.
+#[derive(Debug, Clone)]
+pub struct SegmentRuntime {
+    pub parquet_path: PathBuf,
+    pub column_map: BTreeMap<String, String>,
+    pub display_offset_ms: i64,
+}
+
+impl SourceRuntimeInfo {
+    /// Single-file source: no splicing, one Parquet, one offset.
+    pub fn single(
+        display_name: impl Into<String>,
+        active_parquet: PathBuf,
+        offset_ms: i64,
+        median_dt_ms: i64,
+    ) -> Self {
+        Self {
+            display_name: display_name.into(),
+            active_parquet,
+            offset_ms,
+            median_dt_ms,
+            segments: Vec::new(),
+        }
+    }
 }
 
 impl SourceContext {
@@ -37,8 +66,11 @@ impl SourceContext {
                     .sources
                     .get(source_id)
                     .ok_or_else(|| anyhow!("unknown source_id: {source_id}"))?;
-                let (ts, vs) =
-                    load_aligned_series(&info.active_parquet, col_id, info.offset_ms, window)?;
+                let (ts, vs) = if info.segments.is_empty() {
+                    load_aligned_series(&info.active_parquet, col_id, info.offset_ms, window)?
+                } else {
+                    load_spliced_series(info, col_id, window)?
+                };
                 Ok((
                     ts,
                     vs,
@@ -71,6 +103,45 @@ impl SourceContext {
     }
 }
 
+/// Read one column across every segment of a spliced source.
+///
+/// Segments are concatenated on the display clock and separated by a single `NaN`
+/// break row: filters, differences and trapezoid integrals therefore never reach
+/// across a seam, while timestamps stay truthful.
+fn load_spliced_series(
+    info: &SourceRuntimeInfo,
+    col_id: &str,
+    window: Option<TimeWindow>,
+) -> Result<(Vec<i64>, Vec<f64>)> {
+    let mut ts_out = Vec::new();
+    let mut vs_out = Vec::new();
+    for seg in &info.segments {
+        // A segment only carries the columns its map lists; skip the others instead of
+        // failing the whole calculation.
+        if !seg.column_map.is_empty() && !seg.column_map.contains_key(col_id) {
+            continue;
+        }
+        let col = seg
+            .column_map
+            .get(col_id)
+            .map(|c| c.as_str())
+            .unwrap_or(col_id);
+        let offset = info.offset_ms.saturating_add(seg.display_offset_ms);
+        let (ts, vs) = load_aligned_series(&seg.parquet_path, col, offset, window)?;
+        if ts.is_empty() {
+            continue;
+        }
+        if !ts_out.is_empty() {
+            let seam = *ts_out.last().unwrap();
+            ts_out.push(seam);
+            vs_out.push(f64::NAN);
+        }
+        ts_out.extend_from_slice(&ts);
+        vs_out.extend_from_slice(&vs);
+    }
+    Ok((ts_out, vs_out))
+}
+
 /// Dispatch any of the 4 built-in scientific calculations.
 pub fn execute_calc(
     paths: &AppPaths,
@@ -83,6 +154,7 @@ pub fn execute_calc(
         CalcRequest::CumCompare(r) => run_cum_compare(ctx, r),
         CalcRequest::Correlation(r) => run_correlation(ctx, r),
         CalcRequest::Deviation(r) => run_deviation(paths, ctx, r),
+        CalcRequest::Stability(r) => run_stability(paths, ctx, r),
     }
 }
 
@@ -300,10 +372,206 @@ fn run_temp_comp(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         derived_parquet: Some(out_parquet),
         derived_layers,
+        coefficients: coeffs.clone(),
         matrix_labels: Vec::new(),
         matrix_values: Vec::new(),
         segment_rows: Vec::new(),
         warnings: Vec::new(),
+    })
+}
+
+/// 5. Steady state & zero drift (`stability`):
+///    - valid/point counts, duration, mean, σ, P-P, CV (%)
+///    - least-squares linear drift rate per hour (zero drift)
+///    - optional trend baseline overlay
+fn run_stability(
+    paths: &AppPaths,
+    ctx: &SourceContext,
+    req: &StabilityRequest,
+) -> Result<CalcResult> {
+    let t0 = Instant::now();
+    let run_id = DerivedRunId::generate();
+    if req.series_list.is_empty() {
+        bail!("稳态与零漂需要至少选择 1 条曲线");
+    }
+
+    let mut metrics: Vec<CalcMetric> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut grid: Option<Vec<i64>> = None;
+    let mut overlays: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut first_label = String::new();
+    let mut snapshot: BTreeMap<String, i64> = BTreeMap::new();
+    let mut spread_hours = 0.0f64;
+
+    for (idx, key) in req.series_list.iter().enumerate() {
+        let (ts, vs, _, label) = ctx.load_series(key, req.work_window)?;
+        if idx == 0 {
+            first_label = short_label(&label);
+            grid = Some(ts.clone());
+            snapshot = ctx.offsets_snapshot(&[key]);
+        }
+        let mut count = 0usize;
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut first_t: Option<i64> = None;
+        let mut last_t: Option<i64> = None;
+        // Least squares on (hours since first sample, value).
+        let mut n = 0.0f64;
+        let mut s_x = 0.0f64;
+        let mut s_y = 0.0f64;
+        let mut s_xx = 0.0f64;
+        let mut s_xy = 0.0f64;
+        for (&t, &v) in ts.iter().zip(vs.iter()) {
+            // Break rows between spliced segments carry NaN: they are not samples.
+            if !v.is_finite() {
+                continue;
+            }
+            count += 1;
+            sum += v;
+            sum_sq += v * v;
+            lo = lo.min(v);
+            hi = hi.max(v);
+            first_t.get_or_insert(t);
+            last_t = Some(t);
+            let hours = (t - first_t.unwrap_or(t)) as f64 / 3_600_000.0;
+            n += 1.0;
+            s_x += hours;
+            s_y += v;
+            s_xx += hours * hours;
+            s_xy += hours * v;
+        }
+
+        let short = short_label(&label);
+        if count < 3 {
+            warnings.push(format!("{short}: 区间内有效点不足（{count} 个），未评估"));
+            continue;
+        }
+        let mean = sum / count as f64;
+        let var = (sum_sq / count as f64) - mean * mean;
+        let std = var.max(0.0).sqrt();
+        let pp = hi - lo;
+        let cv_pct = if mean.abs() > 1e-12 {
+            std / mean.abs() * 100.0
+        } else {
+            f64::NAN
+        };
+        let spread_h = match (first_t, last_t) {
+            (Some(a), Some(b)) => (b - a).max(0) as f64 / 3_600_000.0,
+            _ => 0.0,
+        };
+        // Slope of the least-squares line: zero drift per hour.
+        let denom = n * s_xx - s_x * s_x;
+        let slope = if denom.abs() > 1e-12 {
+            (n * s_xy - s_x * s_y) / denom
+        } else {
+            0.0
+        };
+        let base = (s_y - slope * s_x) / n;
+
+        metrics.push(CalcMetric {
+            label: format!("{short} · 均值"),
+            value: format!("{mean:.4}"),
+            highlight: MetricTone::Primary,
+        });
+        metrics.push(CalcMetric {
+            label: format!("{short} · 标准差 σ"),
+            value: format!("{std:.4}"),
+            highlight: MetricTone::Normal,
+        });
+        metrics.push(CalcMetric {
+            label: format!("{short} · 峰峰值 P-P"),
+            value: format!("{pp:.4}"),
+            highlight: MetricTone::Normal,
+        });
+        metrics.push(CalcMetric {
+            label: format!("{short} · 相对波动 CV"),
+            value: if cv_pct.is_finite() {
+                format!("{cv_pct:.3} %")
+            } else {
+                "—".to_string()
+            },
+            highlight: MetricTone::Amber,
+        });
+        metrics.push(CalcMetric {
+            label: format!("{short} · 漂移率"),
+            value: format!("{slope:+.5} / 小时"),
+            highlight: if slope.abs() * spread_h.max(0.01) > pp.abs().max(1e-9) * 0.5 {
+                MetricTone::Rose
+            } else {
+                MetricTone::Emerald
+            },
+        });
+        metrics.push(CalcMetric {
+            label: format!("{short} · 区间 / 有效点"),
+            value: format!("{spread_h:.2} h · {count}/{}", ts.len()),
+            highlight: MetricTone::Normal,
+        });
+        spread_hours = spread_hours.max(spread_h);
+
+        if req.trend_overlay {
+            if let Some(grid_t) = &grid {
+                let anchor_t = first_t.unwrap_or(0);
+                let trend: Vec<f64> = grid_t
+                    .iter()
+                    .map(|t| base + slope * ((*t - anchor_t) as f64 / 3_600_000.0))
+                    .collect();
+                overlays.push((format!("Trend({short})"), trend));
+            }
+        }
+    }
+
+    if metrics.is_empty() {
+        bail!("所选曲线在区间内没有足够有效点");
+    }
+
+    let mut derived_parquet = None;
+    let mut derived_layers = Vec::new();
+    if req.trend_overlay && !overlays.is_empty() {
+        let out_parquet = paths.derived_parquet(run_id.as_str());
+        let col_names: Vec<String> = (0..overlays.len())
+            .map(|i| format!("stability_trend_{}", i + 1))
+            .collect();
+        let cols: Vec<(&str, &[f64])> = overlays
+            .iter()
+            .zip(col_names.iter())
+            .map(|((_, data), name)| (name.as_str(), data.as_slice()))
+            .collect();
+        if let Some(grid_t) = &grid {
+            write_derived_parquet(&out_parquet, grid_t, &cols)?;
+            for (i, (display, _)) in overlays.iter().enumerate() {
+                derived_layers.push(DerivedLayerMeta {
+                    run_id: run_id.clone(),
+                    col_id: col_names[i].clone(),
+                    display_name: display.clone(),
+                    unit: None,
+                    y_axis: YAxisSlot::Y1,
+                    visible: true,
+                    dashed: true,
+                    color_hex: "#F59E0B".into(),
+                    parquet_path: out_parquet.clone(),
+                    source_offsets_snapshot: snapshot.clone(),
+                    stale: false,
+                });
+            }
+            derived_parquet = Some(out_parquet);
+        }
+    }
+
+    Ok(CalcResult {
+        run_id,
+        title: format!("稳态与零漂 · {first_label}"),
+        badge: Some(format!("{spread_hours:.2} h")),
+        metrics,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        derived_parquet,
+        derived_layers,
+        coefficients: Vec::new(),
+        matrix_labels: Vec::new(),
+        matrix_values: Vec::new(),
+        segment_rows: Vec::new(),
+        warnings,
     })
 }
 
@@ -477,6 +745,7 @@ fn run_cum_compare(ctx: &SourceContext, req: &CumCompareRequest) -> Result<CalcR
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         derived_parquet: None,
         derived_layers: Vec::new(),
+        coefficients: Vec::new(),
         matrix_labels: Vec::new(),
         matrix_values: Vec::new(),
         segment_rows: rows,
@@ -578,6 +847,7 @@ fn run_correlation(ctx: &SourceContext, req: &CorrelationRequest) -> Result<Calc
         matrix_labels: labels,
         matrix_values: matrix,
         segment_rows: Vec::new(),
+        coefficients: Vec::new(),
         warnings: Vec::new(),
     })
 }
@@ -736,6 +1006,7 @@ fn run_deviation(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         derived_parquet: Some(out_parquet),
         derived_layers,
+        coefficients: Vec::new(),
         matrix_labels: Vec::new(),
         matrix_values: Vec::new(),
         segment_rows: Vec::new(),
@@ -840,8 +1111,17 @@ fn integrate_segment(
     let mut last_valid: Option<f64> = None;
 
     let mut prev: Option<(i64, f64)> = None;
+    let mut diff_total = 0.0;
     for (&t, &raw_v) in ts.iter().zip(vs.iter()) {
         if !raw_v.is_finite() {
+            // Seam between spliced segments: close the running chunk so the integral and
+            // the cumulative difference never reach across it.
+            if let (Some(a), Some(b)) = (first_valid, last_valid) {
+                diff_total += b - a;
+            }
+            first_valid = None;
+            last_valid = None;
+            prev = None;
             continue;
         }
         let v = if ignore_negative && raw_v < 0.0 {
@@ -863,10 +1143,13 @@ fn integrate_segment(
 
     let total = match mode {
         CumMeasureMode::TrapezoidalIntegral => int_x,
-        CumMeasureMode::CumulativeDiff => match (first_valid, last_valid) {
-            (Some(a), Some(b)) => b - a,
-            _ => 0.0,
-        },
+        CumMeasureMode::CumulativeDiff => {
+            let open = match (first_valid, last_valid) {
+                (Some(a), Some(b)) => b - a,
+                _ => 0.0,
+            };
+            diff_total + open
+        }
     };
     (total, int_x, int_x2)
 }

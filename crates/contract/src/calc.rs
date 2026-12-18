@@ -11,6 +11,8 @@ pub enum CalcTab {
     CumCompare,
     Correlation,
     Deviation,
+    /// Steady-state / zero-drift assessment (mean, σ, P-P, CV, least-squares drift rate).
+    Stability,
     Plugin,
 }
 
@@ -21,6 +23,7 @@ impl CalcTab {
             Self::CumCompare => "累计比对",
             Self::Correlation => "相关系数",
             Self::Deviation => "偏差分析",
+            Self::Stability => "稳态与零漂",
             Self::Plugin => "插件",
         }
     }
@@ -176,6 +179,40 @@ pub enum CalcRequest {
     CumCompare(CumCompareRequest),
     Correlation(CorrelationRequest),
     Deviation(DeviationRequest),
+    Stability(StabilityRequest),
+}
+
+/// Which time range a calculation runs over.
+///
+/// `WorkWindow` uses the framed work interval; `Viewport` the currently visible X span;
+/// `Full` the whole loaded series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalcScope {
+    Viewport,
+    WorkWindow,
+    Full,
+}
+
+impl CalcScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Viewport => "当前视口",
+            Self::WorkWindow => "框选区间",
+            Self::Full => "全量",
+        }
+    }
+}
+
+/// Steady-state / zero-drift assessment over one or more curves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StabilityRequest {
+    /// Curves to assess (each gets its own metric block).
+    pub series_list: Vec<SeriesKey>,
+    pub work_window: Option<TimeWindow>,
+    /// Also write a least-squares trend baseline as a derived overlay curve.
+    #[serde(default)]
+    pub trend_overlay: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +267,10 @@ pub struct CalcResult {
     /// Optional per-segment cumulative table.
     #[serde(default)]
     pub segment_rows: Vec<SegmentComparisonRow>,
+    /// Polynomial coefficients `[d, k1, k2]` when the calculation produced a fit, so a result
+    /// card can be re-applied as known coefficients without re-reading the numbers from text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coefficients: Vec<f64>,
     /// Warnings (e.g. missing data in range, deadzone skipped points).
     #[serde(default)]
     pub warnings: Vec<String>,

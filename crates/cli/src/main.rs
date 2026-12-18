@@ -2,9 +2,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use myplot_contract::{
     AppPaths, CalcRequest, CleaningPipeline, IngestOptions, IpcCommand, SessionState, SourceId,
-    atomic_write_json,
+    TimeWindow, atomic_write_json,
 };
-use myplot_engine::calc::SourceRuntimeInfo;
+use myplot_engine::calc::{SegmentRuntime, SourceRuntimeInfo};
 use myplot_engine::{
     SourceContext, apply_cleaning_pipeline, discover_plugins, execute_calc, run_external_plugin,
 };
@@ -89,6 +89,59 @@ enum CtlAction {
     SetOffset { source_id: String, offset_ms: i64 },
     AlignStart { source_id: String },
     LockX2 { locked: bool },
+    /// Statistics + M4-sampled points for one column (let an agent "see" the waveform).
+    QuerySeries {
+        source_id: String,
+        col_id: String,
+        /// Display-time window in epoch ms (`--start/--end` together, or neither).
+        #[arg(long)]
+        start: Option<i64>,
+        #[arg(long)]
+        end: Option<i64>,
+        #[arg(long, default_value_t = 200)]
+        max_points: usize,
+    },
+    /// Move the X viewport (and pin the work window) to an explicit range.
+    SetWindow {
+        #[arg(long)]
+        start: Option<i64>,
+        #[arg(long)]
+        end: Option<i64>,
+    },
+    /// Import a file as a new source.
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        sheet: Option<String>,
+        #[arg(long)]
+        header_row: Option<usize>,
+        #[arg(long)]
+        time_col: Option<usize>,
+    },
+    /// Apply a non-destructive cleaning pipeline (JSON body of `CleaningPipeline`).
+    ApplyCleaning {
+        source_id: String,
+        #[arg(long)]
+        json: String,
+    },
+    /// Run any calc request (JSON body of `CalcRequest`).
+    RunCalc {
+        #[arg(long)]
+        json: String,
+    },
+    ExportCsv {
+        source_id: String,
+        out: PathBuf,
+        #[arg(long, default_value_t = true)]
+        cleaned: bool,
+    },
+    /// Escape hatch: send an arbitrary `IpcCommand` JSON (arg, file or stdin).
+    Raw {
+        #[arg(long)]
+        json: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -196,9 +249,15 @@ async fn main() -> Result<()> {
             fs::create_dir_all(out.join("raw"))?;
             fs::create_dir_all(out.join("derived"))?;
             for entry in &sess.sources {
-                let src_pq = paths.raw_parquet(&entry.raw_fingerprint);
-                if src_pq.exists() {
-                    fs::copy(&src_pq, out.join("raw").join(format!("{}.parquet", entry.raw_fingerprint)))?;
+                for seg in &entry.segments {
+                    let src_pq = paths.raw_parquet(&seg.raw_fingerprint);
+                    if src_pq.exists() {
+                        fs::copy(
+                            &src_pq,
+                            out.join("raw")
+                                .join(format!("{}.parquet", seg.raw_fingerprint)),
+                        )?;
+                    }
                 }
             }
             for layer in &sess.derived_layers {
@@ -226,6 +285,83 @@ async fn main() -> Result<()> {
                     source_id: SourceId::new(source_id),
                 },
                 CtlAction::LockX2 { locked } => IpcCommand::SetX2Locked { locked },
+                CtlAction::QuerySeries {
+                    source_id,
+                    col_id,
+                    start,
+                    end,
+                    max_points,
+                } => IpcCommand::QuerySeries {
+                    source_id: SourceId::new(source_id),
+                    col_id,
+                    window: match (start, end) {
+                        (Some(a), Some(b)) => Some(TimeWindow {
+                            t_start_ms: a,
+                            t_end_ms: b,
+                        }),
+                        _ => None,
+                    },
+                    max_points: Some(max_points),
+                },
+                CtlAction::SetWindow { start, end } => IpcCommand::SetWindow {
+                    window: match (start, end) {
+                        (Some(a), Some(b)) => Some(TimeWindow {
+                            t_start_ms: a,
+                            t_end_ms: b,
+                        }),
+                        _ => None,
+                    },
+                },
+                CtlAction::Import {
+                    path,
+                    sheet,
+                    header_row,
+                    time_col,
+                } => {
+                    let preview = registry.preview(&path, sheet.as_deref())?;
+                    IpcCommand::ImportSource {
+                        options: IngestOptions {
+                            path,
+                            sheet_name: sheet.or(preview.selected_sheet),
+                            header_row: header_row.unwrap_or(preview.detected_header_row),
+                            time_col: time_col.unwrap_or(preview.detected_time_col),
+                            delimiter: preview.detected_delimiter,
+                            ..Default::default()
+                        },
+                    }
+                }
+                CtlAction::ApplyCleaning { source_id, json } => IpcCommand::ApplyCleaning {
+                    source_id: SourceId::new(source_id),
+                    pipeline: serde_json::from_str(&json)
+                        .context("--json must be a CleaningPipeline object")?,
+                },
+                CtlAction::RunCalc { json } => IpcCommand::RunCalc {
+                    request: serde_json::from_str(&json)
+                        .context("--json must be a CalcRequest object")?,
+                },
+                CtlAction::ExportCsv {
+                    source_id,
+                    out,
+                    cleaned,
+                } => IpcCommand::ExportCsv {
+                    source_id: SourceId::new(source_id),
+                    output_path: out,
+                    use_cleaned: cleaned,
+                },
+                CtlAction::Raw { json, file } => {
+                    let body = match (json, file) {
+                        (Some(j), _) => j,
+                        (None, Some(f)) => fs::read_to_string(&f)
+                            .with_context(|| format!("read {}", f.display()))?,
+                        (None, None) => {
+                            let mut buf = String::new();
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                            buf
+                        }
+                    };
+                    serde_json::from_str(body.trim())
+                        .context("raw body must be an IpcCommand JSON object")?
+                }
             };
             let resp = send_ipc_command(socket.as_deref(), cmd).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -241,18 +377,35 @@ fn build_session_context(
 ) -> Result<SourceContext> {
     let mut ctx = SourceContext::default();
     for entry in &sess.sources {
-        let ing = registry.ingest_cached(paths, &entry.ingest, None)?;
-        let active_parquet = if entry.cleaning.enabled_count() > 0 {
-            apply_cleaning_pipeline(
-                paths,
-                &ing.meta.fingerprint,
-                &ing.meta.raw_parquet_path,
-                ing.meta.median_dt_ms,
-                &entry.cleaning,
-            )?
-            .cleaned_parquet_path
-        } else {
-            ing.meta.raw_parquet_path.clone()
+        let mut segments = Vec::new();
+        let mut first_active: Option<PathBuf> = None;
+        let mut median_dt_ms = 1000;
+        for seg in &entry.segments {
+            let ing = registry.ingest_cached(paths, &seg.ingest, None)?;
+            let active_parquet = if entry.cleaning.enabled_count() > 0 {
+                apply_cleaning_pipeline(
+                    paths,
+                    &ing.meta.fingerprint,
+                    &ing.meta.raw_parquet_path,
+                    ing.meta.median_dt_ms,
+                    &entry.cleaning,
+                )?
+                .cleaned_parquet_path
+            } else {
+                ing.meta.raw_parquet_path.clone()
+            };
+            if first_active.is_none() {
+                median_dt_ms = ing.meta.median_dt_ms;
+                first_active = Some(active_parquet.clone());
+            }
+            segments.push(SegmentRuntime {
+                parquet_path: active_parquet,
+                column_map: seg.column_map.clone(),
+                display_offset_ms: seg.display_offset_ms,
+            });
+        }
+        let Some(active_parquet) = first_active else {
+            continue;
         };
         ctx.sources.insert(
             entry.source_id.clone(),
@@ -260,7 +413,8 @@ fn build_session_context(
                 display_name: entry.display_name.clone(),
                 active_parquet,
                 offset_ms: entry.offset_ms,
-                median_dt_ms: ing.meta.median_dt_ms,
+                median_dt_ms,
+                segments,
             },
         );
     }

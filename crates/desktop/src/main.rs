@@ -68,7 +68,15 @@ fn main() {
 
 fn handle_ipc_request(state: &Arc<Mutex<WorkbenchState>>, req: IpcRequest) -> IpcResponse {
     let id = req.id.clone();
-    match req.command {
+    // Read-only commands never need a repaint; everything else must be visible immediately.
+    let mutating = !matches!(
+        &req.command,
+        IpcCommand::Ping
+            | IpcCommand::GetSession
+            | IpcCommand::PreviewFile { .. }
+            | IpcCommand::QuerySeries { .. }
+    );
+    let resp = match req.command {
         IpcCommand::Ping => IpcResponse::ok(
             id,
             IpcEvent::Pong {
@@ -118,6 +126,30 @@ fn handle_ipc_request(state: &Arc<Mutex<WorkbenchState>>, req: IpcRequest) -> Ip
             match st.registry.preview(&path, sheet_name.as_deref()) {
                 Ok(preview) => IpcResponse::ok(id, IpcEvent::Preview { preview }),
                 Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        IpcCommand::AttachSegment { source_id, options } => {
+            let mut st = state.lock().unwrap();
+            let idx = st
+                .session
+                .sources
+                .iter()
+                .position(|s| s.source_id == source_id);
+            match idx {
+                Some(idx) => match st.attach_segment_to_source(idx, options) {
+                    Ok(aligned) => IpcResponse::ok(
+                        id,
+                        IpcEvent::Ack {
+                            message: format!(
+                                "spliced segment onto {} ({aligned} aligned columns, {} segments)",
+                                source_id.0,
+                                st.session.sources[idx].segments.len()
+                            ),
+                        },
+                    ),
+                    Err(e) => IpcResponse::err(id, e.to_string()),
+                },
+                None => IpcResponse::err(id, format!("unknown source_id: {}", source_id.0)),
             }
         }
         IpcCommand::ImportSource { options } => {
@@ -289,5 +321,42 @@ fn handle_ipc_request(state: &Arc<Mutex<WorkbenchState>>, req: IpcRequest) -> Ip
                 IpcResponse::err(id, format!("unknown source_id: {source_id}"))
             }
         }
+        IpcCommand::QuerySeries {
+            source_id,
+            col_id,
+            window,
+            max_points,
+        } => {
+            let mut st = state.lock().unwrap();
+            match st.query_series(&source_id, &col_id, window, max_points.unwrap_or(200)) {
+                Ok(data) => IpcResponse::ok(
+                    id,
+                    IpcEvent::SeriesData {
+                        data: Box::new(data),
+                    },
+                ),
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
+        IpcCommand::SetWindow { window } => {
+            let mut st = state.lock().unwrap();
+            st.session.work_window = window;
+            if let Some(w) = window {
+                st.zoom_to_window(w);
+            }
+            IpcResponse::ok(
+                id,
+                IpcEvent::Ack {
+                    message: "window updated".into(),
+                },
+            )
+        }
+    };
+    // Wake the GPUI side so an AI-issued mutation is on screen right away.
+    if mutating && resp.ok {
+        if let Ok(st) = state.lock() {
+            st.ipc_wake.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+    resp
 }

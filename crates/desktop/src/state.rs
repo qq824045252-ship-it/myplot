@@ -1,7 +1,7 @@
 use crate::tokens::SERIES_COLORS;
 use anyhow::Result;
 use myplot_contract::*;
-use myplot_engine::calc::SourceRuntimeInfo;
+use myplot_engine::calc::{SegmentRuntime, SourceRuntimeInfo};
 use myplot_engine::{
     DiscoveredPlugin, SourceContext, apply_cleaning_pipeline, discover_plugins, execute_calc,
     export_parquet_to_csv, load_or_init_presets, match_column_hint, run_external_plugin,
@@ -10,10 +10,13 @@ use myplot_engine::{
 use myplot_ingest::{IngestRegistry, read_parquet_column_names};
 use myplot_viewport::{
     ColumnLruCache, TablePage, ViewportState, compute_auto_range, compute_start_align_offset_ms,
-    format_epoch_ms_hms,
+    format_epoch_ms_hms, format_epoch_ms_md, m4_downsample,
 };
+use uuid::Uuid;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerMode {
@@ -127,13 +130,74 @@ impl CumUnitChoice {
     }
 }
 
+/// One recording of a source: its own read-only Parquet (raw or cleaned copy) plus the
+/// column aliases that map the source's canonical columns onto what this file stores.
+#[derive(Debug, Clone)]
+pub struct LoadedSegment {
+    pub meta: SourceMeta,
+    pub active_parquet: PathBuf,
+    pub cleaned_columns: HashSet<String>,
+    /// canonical source column id -> column name inside this segment's Parquet.
+    pub column_map: BTreeMap<String, String>,
+}
+
+impl LoadedSegment {
+    pub fn from_meta(meta: SourceMeta) -> Self {
+        let active_parquet = meta.raw_parquet_path.clone();
+        Self {
+            meta,
+            active_parquet,
+            cleaned_columns: HashSet::new(),
+            column_map: BTreeMap::new(),
+        }
+    }
+
+    /// Column name this segment actually stores for a canonical source column.
+    pub fn column_for<'a>(&'a self, canonical: &'a str) -> &'a str {
+        self.column_map
+            .get(canonical)
+            .map(|c| c.as_str())
+            .unwrap_or(canonical)
+    }
+}
+
 /// Runtime metadata + active Parquet path for one loaded data source.
+///
+/// `meta` / `active_parquet` / `cleaned_columns` mirror the FIRST segment (the source's
+/// own column list and display name come from it); `segments` carries every recording.
 #[derive(Debug, Clone)]
 pub struct LoadedSource {
     pub meta: SourceMeta,
     pub active_parquet: PathBuf,
     pub cleaned_columns: HashSet<String>,
+    pub segments: Vec<LoadedSegment>,
     pub expanded: bool,
+}
+
+impl LoadedSource {
+    pub fn new(segments: Vec<LoadedSegment>, expanded: bool) -> Self {
+        let mut out = Self {
+            meta: segments[0].meta.clone(),
+            active_parquet: segments[0].active_parquet.clone(),
+            cleaned_columns: segments[0].cleaned_columns.clone(),
+            segments,
+            expanded,
+        };
+        out.sync_primary();
+        out
+    }
+
+    /// Refresh the mirrored primary-segment fields after cleaning or re-import.
+    ///
+    /// `meta` deliberately stays put: it is the source's CANONICAL column list (cleaning adds
+    /// manufactured columns there), while each segment keeps its own raw schema.
+    pub fn sync_primary(&mut self) {
+        if let Some(first) = self.segments.first() {
+            self.active_parquet = first.active_parquet.clone();
+            self.cleaned_columns = first.cleaned_columns.clone();
+        }
+    }
+
 }
 
 /// State of the 50-row import preview dialog.
@@ -174,15 +238,72 @@ pub struct SeriesMetaLite {
     pub legend_label: String,
     pub short_label: String,
     pub unit: Option<String>,
-    pub parquet_path: PathBuf,
-    pub col_id: String,
-    pub offset_ms: i64,
-    pub median_dt_ms: i64,
+    /// One read job per segment; a single-segment source has exactly one.
+    pub chunks: Vec<SeriesChunk>,
     pub y_axis: YAxisSlot,
     pub color_hex: String,
     pub dashed: bool,
     pub stale: bool,
     pub selected: bool,
+}
+
+/// One segment's read job inside a curve: its Parquet, the column it stores there, and the
+/// shift that maps its raw clock onto the display strip.
+#[derive(Debug, Clone)]
+pub struct SeriesChunk {
+    pub parquet_path: PathBuf,
+    pub col_id: String,
+    /// raw -> display shift, source offset already folded in.
+    pub display_offset_ms: i64,
+    pub median_dt_ms: i64,
+    pub raw_t_start_ms: i64,
+    pub raw_t_end_ms: i64,
+    /// Segment label for the boundary ruler (`12.17 第二班`).
+    pub label: String,
+}
+
+impl SeriesChunk {
+    pub fn display_span(&self) -> (i64, i64) {
+        (
+            self.raw_t_start_ms.saturating_add(self.display_offset_ms),
+            self.raw_t_end_ms.saturating_add(self.display_offset_ms),
+        )
+    }
+}
+
+/// One entry of the per-source segment bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentChip {
+    pub index: usize,
+    /// `MM.DD` of the recording's own first sample.
+    pub date_label: String,
+    pub label: String,
+    pub offset_ms: i64,
+    pub row_count: u64,
+}
+
+/// Read jobs for one canonical column of a source: one per segment, offsets already folded.
+pub fn column_chunks(
+    entry: &SourceSessionEntry,
+    loaded: &LoadedSource,
+    canonical_col: &str,
+) -> Vec<SeriesChunk> {
+    let mut out = Vec::new();
+    for (idx, seg) in loaded.segments.iter().enumerate() {
+        let Some(sess) = entry.segments.get(idx) else {
+            continue;
+        };
+        out.push(SeriesChunk {
+            parquet_path: seg.active_parquet.clone(),
+            col_id: seg.column_for(canonical_col).to_string(),
+            display_offset_ms: entry.offset_ms.saturating_add(sess.display_offset_ms),
+            median_dt_ms: seg.meta.median_dt_ms.max(1),
+            raw_t_start_ms: seg.meta.t_min_ms,
+            raw_t_end_ms: seg.meta.t_max_ms,
+            label: sess.display_name.clone(),
+        });
+    }
+    out
 }
 
 /// A recorded step in the step-by-step analysis workflow.
@@ -275,6 +396,13 @@ pub struct WorkbenchState {
     pub dev_test_key: Option<SeriesKey>,
     pub dev_ref_key: Option<SeriesKey>,
 
+    /// Time range every calculation runs over (switcher at the top of the calc drawer).
+    pub calc_scope: CalcScope,
+
+    // 稳态与零漂
+    pub stability_keys: Vec<SeriesKey>,
+    pub stability_trend_overlay: bool,
+
     pub selected_preset_id: Option<String>,
     pub selected_plugin_idx: usize,
     pub calc_steps: Vec<CalcStepRecord>,
@@ -284,6 +412,10 @@ pub struct WorkbenchState {
 
     // Stale offset backup when unlocking & dragging X2 while derived layers exist
     pub pre_drag_x2_offset: Option<(SourceId, i64)>,
+
+    // Spliced-source segment bar (which segment the micro-adjust buttons edit)
+    pub active_segment_idx: usize,
+    pub segment_locked: bool,
 
     // Virtualized DataTable paging
     pub table_source_idx: usize,
@@ -295,6 +427,9 @@ pub struct WorkbenchState {
 
     // Performance & IPC telemetry
     pub ipc_connected: bool,
+    /// Set by the IPC thread after a state-changing command; the GPUI side polls it and
+    /// repaints, so an AI's mutation is visible immediately without touching the mouse.
+    pub ipc_wake: Arc<AtomicBool>,
 }
 
 impl WorkbenchState {
@@ -360,6 +495,9 @@ impl WorkbenchState {
 
             dev_test_key: None,
             dev_ref_key: None,
+            calc_scope: CalcScope::Viewport,
+            stability_keys: Vec::new(),
+            stability_trend_overlay: true, 
 
             selected_preset_id: None,
             selected_plugin_idx: 0,
@@ -368,11 +506,14 @@ impl WorkbenchState {
             last_error: None,
             status_message: None,
             pre_drag_x2_offset: None,
+            active_segment_idx: 0,
+            segment_locked: false,
             table_source_idx: 0,
             table_page_start: 0,
             cached_table_page: None,
             import_modal: None,
             ipc_connected: false,
+            ipc_wake: Arc::new(AtomicBool::new(false)),
         };
 
         if !initial_files.is_empty() {
@@ -622,8 +763,7 @@ impl WorkbenchState {
             SourceSessionEntry {
                 source_id: sid_a.clone(),
                 display_name: meta_a.display_name.clone(),
-                ingest: opts_a,
-                raw_fingerprint: meta_a.fingerprint.clone(),
+                segments: vec![demo_segment(&opts_a, &meta_a, 0)],
                 offset_ms: 0,
                 axis_role: XAxisRole::X1Baseline,
                 cleaning: cleaning_a,
@@ -633,8 +773,7 @@ impl WorkbenchState {
             SourceSessionEntry {
                 source_id: sid_b.clone(),
                 display_name: meta_b.display_name.clone(),
-                ingest: opts_b,
-                raw_fingerprint: meta_b.fingerprint.clone(),
+                segments: vec![demo_segment(&opts_b, &meta_b, 0)],
                 offset_ms: 12_400,
                 axis_role: XAxisRole::X2Active,
                 cleaning: CleaningPipeline::default(),
@@ -643,19 +782,14 @@ impl WorkbenchState {
             },
         ];
 
+        let mut seg_a = LoadedSegment::from_meta(meta_a);
+        seg_a.active_parquet = clean_out.cleaned_parquet_path;
+        seg_a.cleaned_columns = clean_out.affected_columns.into_iter().collect();
+        let mut seg_b = LoadedSegment::from_meta(meta_b);
+        seg_b.active_parquet = demo_b_pq;
         self.loaded = vec![
-            LoadedSource {
-                meta: meta_a,
-                active_parquet: clean_out.cleaned_parquet_path,
-                cleaned_columns: clean_out.affected_columns.into_iter().collect(),
-                expanded: true,
-            },
-            LoadedSource {
-                meta: meta_b,
-                active_parquet: demo_b_pq,
-                cleaned_columns: HashSet::new(),
-                expanded: true,
-            },
+            LoadedSource::new(vec![seg_a], true),
+            LoadedSource::new(vec![seg_b], true),
         ];
 
         self.selected_curve = Some(SelectedCurve {
@@ -675,10 +809,11 @@ impl WorkbenchState {
         let removed_loaded = self.loaded.remove(source_idx);
         let sid = removed_entry.source_id;
 
-        // Free LRU memory for the closed source immediately
-        self.cache.invalidate_file(&removed_loaded.active_parquet);
-        self.cache
-            .invalidate_file(&removed_loaded.meta.raw_parquet_path);
+        // Free LRU memory for the closed source immediately (every segment, raw + cleaned)
+        for seg in &removed_loaded.segments {
+            self.cache.invalidate_file(&seg.active_parquet);
+            self.cache.invalidate_file(&seg.meta.raw_parquet_path);
+        }
 
         // Clear selected curve if it belonged to this source
         if self
@@ -764,6 +899,7 @@ impl WorkbenchState {
         }
         self.corr_selected_keys
             .retain(|k| k.source_id() != Some(&sid));
+        self.stability_keys.retain(|k| k.source_id() != Some(&sid));
 
         self.status_message = Some(format!("已关闭数据源「{}」", removed_entry.display_name));
         self.sync_calc_defaults();
@@ -840,6 +976,7 @@ impl WorkbenchState {
             self.cum_test_key = None;
             self.cum_ref_key = None;
             self.corr_selected_keys.clear();
+            self.stability_keys.clear();
             self.table_source_idx = 0;
             // Stale calc/table errors belong to the dropped demo too.
             self.last_error = None;
@@ -883,20 +1020,28 @@ impl WorkbenchState {
         self.session.sources.push(SourceSessionEntry {
             source_id: source_id.clone(),
             display_name: meta.display_name.clone(),
-            ingest: opts,
-            raw_fingerprint: meta.fingerprint.clone(),
+            segments: vec![SourceSegment {
+                segment_id: Uuid::new_v4().to_string(),
+                display_name: segment_display_name(&meta),
+                ingest: opts,
+                raw_fingerprint: meta.fingerprint.clone(),
+                raw_t_start_ms: meta.t_min_ms,
+                raw_t_end_ms: meta.t_max_ms,
+                row_count: meta.row_count,
+                median_dt_ms: meta.median_dt_ms,
+                display_offset_ms: 0,
+                column_map: BTreeMap::new(),
+            }],
             offset_ms: 0,
             axis_role: role,
             cleaning,
             visible_columns: vis,
             unit_overrides: BTreeMap::new(),
         });
-        self.loaded.push(LoadedSource {
-            meta: meta.clone(),
-            active_parquet: meta.raw_parquet_path.clone(),
-            cleaned_columns: HashSet::new(),
-            expanded: true,
-        });
+        self.loaded.push(LoadedSource::new(
+            vec![LoadedSegment::from_meta(meta.clone())],
+            true,
+        ));
 
         self.clean_target_source_idx = self.loaded.len().saturating_sub(1);
         self.clean_target_cols.clear();
@@ -995,21 +1140,20 @@ impl WorkbenchState {
     /// Auto-scale ONLY one Y axis (`Y1` or `Y2`) without disturbing the other axis or X zoom!
     pub fn auto_scale_single_y(&mut self, target_slot: YAxisSlot) {
         let mut loaded_series = Vec::new();
-        let source_pairs: Vec<(PathBuf, String, i64)> = self
-            .session
-            .sources
-            .iter()
-            .zip(self.loaded.iter())
-            .flat_map(|(entry, loaded)| {
-                entry.visible_columns.iter().filter_map(move |(cid, cfg)| {
-                    if cfg.visible && cfg.y_axis == target_slot {
-                        Some((loaded.active_parquet.clone(), cid.clone(), entry.offset_ms))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
+        let mut source_pairs: Vec<(PathBuf, String, i64)> = Vec::new();
+        for (entry, loaded) in self.session.sources.iter().zip(self.loaded.iter()) {
+            for (cid, cfg) in &entry.visible_columns {
+                if !cfg.visible || cfg.y_axis != target_slot {
+                    continue;
+                }
+                // One read job per segment: a spliced source contributes several chunks.
+                source_pairs.extend(
+                    column_chunks(entry, loaded, cid)
+                        .into_iter()
+                        .map(|c| (c.parquet_path, c.col_id, c.display_offset_ms)),
+                );
+            }
+        }
 
         for (pq, cid, offset_ms) in source_pairs {
             if let (Ok(ts), Ok(vs)) = (
@@ -1085,6 +1229,33 @@ impl WorkbenchState {
     pub fn build_source_context(&self) -> SourceContext {
         let mut ctx = SourceContext::default();
         for (entry, loaded) in self.session.sources.iter().zip(self.loaded.iter()) {
+            let mut segments = Vec::new();
+            for (idx, seg) in loaded.segments.iter().enumerate() {
+                let display_offset_ms = entry
+                    .segments
+                    .get(idx)
+                    .map(|s| s.display_offset_ms)
+                    .unwrap_or(0);
+                // The engine sees the SEGMENT's own names, so every spliced recording keeps
+                // its own schema while canonical keys stay stable. Only columns this
+                // segment actually provides are mapped; the rest are skipped by the engine
+                // instead of failing the whole calculation.
+                let mut column_map: BTreeMap<String, String> = BTreeMap::new();
+                for col in &loaded.meta.columns {
+                    let target = seg.column_for(&col.col_id).to_string();
+                    let provided = seg.column_map.contains_key(&col.col_id)
+                        || seg.meta.columns.iter().any(|c| c.col_id == col.col_id)
+                        || seg.meta.columns.iter().any(|c| c.col_id == target);
+                    if provided {
+                        column_map.insert(col.col_id.clone(), target);
+                    }
+                }
+                segments.push(SegmentRuntime {
+                    parquet_path: seg.active_parquet.clone(),
+                    column_map,
+                    display_offset_ms,
+                });
+            }
             ctx.sources.insert(
                 entry.source_id.clone(),
                 SourceRuntimeInfo {
@@ -1092,6 +1263,7 @@ impl WorkbenchState {
                     active_parquet: loaded.active_parquet.clone(),
                     offset_ms: entry.offset_ms,
                     median_dt_ms: loaded.meta.median_dt_ms,
+                    segments,
                 },
             );
         }
@@ -1116,39 +1288,49 @@ impl WorkbenchState {
         if source_idx >= self.session.sources.len() || source_idx >= self.loaded.len() {
             return Ok(());
         }
-        let old_active = self.loaded[source_idx].active_parquet.clone();
         let cleaning = self.session.sources[source_idx].cleaning.clone();
-        let fingerprint = self.loaded[source_idx].meta.fingerprint.clone();
-        let raw_path = self.loaded[source_idx].meta.raw_parquet_path.clone();
-        let median_dt_ms = self.loaded[source_idx].meta.median_dt_ms;
 
         // (active parquet, cleaned columns, manufactured (new_col, source_col, row_count))
         let mut manufactured: Vec<(String, Option<String>)> = Vec::new();
         let mut row_count = self.loaded[source_idx].meta.row_count;
-        let (new_active, cleaned_columns) = if cleaning.enabled_count() == 0 {
-            (raw_path, HashSet::new())
-        } else {
-            let out = apply_cleaning_pipeline(
-                &self.paths,
-                &fingerprint,
-                &raw_path,
-                median_dt_ms,
-                &cleaning,
-            )?;
-            row_count = out.row_count;
-            for step in &cleaning.steps {
-                if !step.enabled {
-                    continue;
-                }
-                if let Some(v) = cleaning_output_column(&step.op) {
-                    manufactured.push(v);
-                }
+        for step in &cleaning.steps {
+            if !step.enabled {
+                continue;
             }
-            (
-                out.cleaned_parquet_path,
-                out.affected_columns.into_iter().collect::<HashSet<String>>(),
-            )
-        };
+            if let Some(v) = cleaning_output_column(&step.op) {
+                manufactured.push(v);
+            }
+        }
+
+        // Every recording runs the SAME pipeline on its own Parquet: the ops are translated
+        // onto that segment's column names and steps whose column it does not carry are
+        // dropped, so no segment is ever forced to invent data.
+        let mut old_paths: Vec<PathBuf> = Vec::new();
+        let segment_count = self.loaded[source_idx].segments.len();
+        for seg_idx in 0..segment_count {
+            let seg = self.loaded[source_idx].segments[seg_idx].clone();
+            old_paths.push(seg.active_parquet.clone());
+            let pipeline = translate_cleaning(&cleaning, &seg);
+            let (new_active, cleaned_columns) = if pipeline.enabled_count() == 0 {
+                (seg.meta.raw_parquet_path.clone(), HashSet::new())
+            } else {
+                let out = apply_cleaning_pipeline(
+                    &self.paths,
+                    &seg.meta.fingerprint,
+                    &seg.meta.raw_parquet_path,
+                    seg.meta.median_dt_ms,
+                    &pipeline,
+                )?;
+                row_count = out.row_count;
+                (
+                    out.cleaned_parquet_path,
+                    out.affected_columns.into_iter().collect::<HashSet<String>>(),
+                )
+            };
+            self.loaded[source_idx].segments[seg_idx].active_parquet = new_active;
+            self.loaded[source_idx].segments[seg_idx].cleaned_columns = cleaned_columns;
+        }
+        let new_active = self.loaded[source_idx].segments[0].active_parquet.clone();
 
         // Real schema of the file the canvas will now read from.
         let actual_columns: HashSet<String> = match read_parquet_column_names(&new_active) {
@@ -1250,9 +1432,10 @@ impl WorkbenchState {
             }
         }
 
-        self.loaded[source_idx].active_parquet = new_active;
-        self.loaded[source_idx].cleaned_columns = cleaned_columns;
-        self.cache.invalidate_file(&old_active);
+        self.loaded[source_idx].sync_primary();
+        for path in old_paths {
+            self.cache.invalidate_file(&path);
+        }
         self.cached_table_page = None;
         self.auto_scale_y();
         Ok(())
@@ -1261,25 +1444,19 @@ impl WorkbenchState {
     /// Instant statistics of the currently VISIBLE curves inside `window`
     /// (used by the floating box-selection action bar).
     pub fn compute_selection_stats(&mut self, window: TimeWindow) -> Option<SelectionStats> {
-        let pairs: Vec<(PathBuf, String, i64)> = self
-            .session
-            .sources
-            .iter()
-            .zip(self.loaded.iter())
-            .flat_map(|(entry, loaded)| {
-                entry
-                    .visible_columns
-                    .iter()
-                    .filter(|(_, cfg)| cfg.visible)
-                    .map(move |(cid, _)| {
-                        (
-                            loaded.active_parquet.clone(),
-                            cid.clone(),
-                            entry.offset_ms,
-                        )
-                    })
-            })
-            .collect();
+        let mut pairs: Vec<(PathBuf, String, i64)> = Vec::new();
+        for (entry, loaded) in self.session.sources.iter().zip(self.loaded.iter()) {
+            for (cid, cfg) in &entry.visible_columns {
+                if !cfg.visible {
+                    continue;
+                }
+                pairs.extend(
+                    column_chunks(entry, loaded, cid)
+                        .into_iter()
+                        .map(|c| (c.parquet_path, c.col_id, c.display_offset_ms)),
+                );
+            }
+        }
         let derived: Vec<(PathBuf, String)> = self
             .session
             .derived_layers
@@ -1347,6 +1524,7 @@ impl WorkbenchState {
     pub fn start_box_overlay(&mut self, window: TimeWindow) {
         let stats = self.compute_selection_stats(window);
         self.session.work_window = Some(window);
+        self.calc_scope = CalcScope::WorkWindow;
         self.box_overlay = Some(BoxSelectionOverlay {
             window,
             stats,
@@ -1387,6 +1565,7 @@ impl WorkbenchState {
     /// 📌 Lock the range as `session.work_window` (drives every analysis calculation).
     pub fn pin_work_window(&mut self, window: TimeWindow) {
         self.session.work_window = Some(window);
+        self.calc_scope = CalcScope::WorkWindow;
         if let Some(ov) = self.box_overlay.as_mut() {
             if ov.window == window {
                 ov.pinned = true;
@@ -1556,16 +1735,35 @@ impl WorkbenchState {
         ) else {
             return;
         };
+        // Strip start on the display clock (segment shifts folded in, source offset excluded).
         let x1_min = self
-            .loaded
+            .session
+            .sources
             .iter()
-            .find(|l| l.meta.source_id == x1_id)
-            .map(|l| l.meta.t_min_ms);
+            .find(|s| s.source_id == x1_id)
+            .and_then(|s| s.plot_span())
+            .map(|(lo, _)| lo.saturating_sub(
+                self.session
+                    .sources
+                    .iter()
+                    .find(|s| s.source_id == x1_id)
+                    .map(|s| s.offset_ms)
+                    .unwrap_or(0),
+            ));
         let x2_min = self
-            .loaded
+            .session
+            .sources
             .iter()
-            .find(|l| l.meta.source_id == x2_id)
-            .map(|l| l.meta.t_min_ms);
+            .find(|s| s.source_id == x2_id)
+            .and_then(|s| s.plot_span())
+            .map(|(lo, _)| lo.saturating_sub(
+                self.session
+                    .sources
+                    .iter()
+                    .find(|s| s.source_id == x2_id)
+                    .map(|s| s.offset_ms)
+                    .unwrap_or(0),
+            ));
         if let (Some(t1), Some(t2)) = (x1_min, x2_min) {
             let new_offset = compute_start_align_offset_ms(t1, t2);
             if let Some(entry) = self
@@ -1594,20 +1792,19 @@ impl WorkbenchState {
     /// stroke, so the strip does not switch colour at the joints. Returns how many sources
     /// were moved (0 = nothing to stitch).
     pub fn stitch_sources_end_to_end(&mut self) -> usize {
+        // Span of each source on its own display strip (internal segment shifts included,
+        // source offset excluded so the ordering follows the real clocks).
         let mut spans: Vec<(SourceId, i64, i64)> = self
             .session
             .sources
             .iter()
             .filter_map(|entry| {
-                let l = self
-                    .loaded
-                    .iter()
-                    .find(|l| l.meta.source_id == entry.source_id)?;
-                (l.meta.row_count > 0 && l.meta.t_max_ms > l.meta.t_min_ms).then(|| {
+                let (lo, hi) = entry.plot_span()?;
+                (hi > lo).then(|| {
                     (
                         entry.source_id.clone(),
-                        l.meta.t_min_ms,
-                        l.meta.t_max_ms,
+                        lo.saturating_sub(entry.offset_ms),
+                        hi.saturating_sub(entry.offset_ms),
                     )
                 })
             })
@@ -1833,6 +2030,15 @@ impl WorkbenchState {
         if self.cum_ref_key.is_none() {
             self.cum_ref_key = self.dev_ref_key.clone();
         }
+        if self.stability_keys.is_empty() {
+            self.stability_keys = self
+                .checked_curves()
+                .into_iter()
+                .filter(|c| c.key.source_id().is_some())
+                .map(|c| c.key)
+                .take(4)
+                .collect();
+        }
         if self.corr_selected_keys.is_empty() {
             let vis: Vec<SeriesKey> = self
                 .checked_curves()
@@ -1864,6 +2070,21 @@ impl WorkbenchState {
 
     /// Execute a built-in calculation using explicit user-configured parameters.
     #[allow(clippy::too_many_arguments)]
+    /// The time range calculations should use, honoring the drawer's scope switcher.
+    ///
+    /// 「框选区间」 falls back to the viewport when nothing was framed, so the switcher can
+    /// never silently widen a calculation to the full series.
+    pub fn calc_window(&self) -> Option<TimeWindow> {
+        let viewport_window = || {
+            TimeWindow::normalized(self.viewport.x_start_ms, self.viewport.x_end_ms)
+        };
+        match self.calc_scope {
+            CalcScope::Full => None,
+            CalcScope::Viewport => Some(viewport_window()),
+            CalcScope::WorkWindow => Some(self.session.work_window.unwrap_or_else(viewport_window)),
+        }
+    }
+
     pub fn execute_calc_with_params(
         &mut self,
         known_k2: f64,
@@ -1938,7 +2159,7 @@ impl WorkbenchState {
                         signal_input,
                         ref_temp: ref_temp_opt,
                         known_coeffs,
-                        work_window: self.session.work_window,
+                        work_window: self.calc_window(),
                     }),
                 )
             }
@@ -2006,7 +2227,7 @@ impl WorkbenchState {
                     &CalcRequest::Correlation(CorrelationRequest {
                         series_list: self.corr_selected_keys.clone(),
                         method: self.corr_method,
-                        work_window: self.session.work_window,
+                        work_window: self.calc_window(),
                     }),
                 )
             }
@@ -2027,7 +2248,23 @@ impl WorkbenchState {
                         ref_series: rk,
                         deadzone_eps: deadzone_eps.max(0.0),
                         tolerance_pct: tolerance_pct.max(0.001),
-                        work_window: self.session.work_window,
+                        work_window: self.calc_window(),
+                    }),
+                )
+            }
+            CalcTab::Stability => {
+                if self.stability_keys.is_empty() {
+                    self.last_error =
+                        Some("稳态与零漂：请至少勾选一条曲线".into());
+                    return;
+                }
+                execute_calc(
+                    &self.paths,
+                    &ctx,
+                    &CalcRequest::Stability(StabilityRequest {
+                        series_list: self.stability_keys.clone(),
+                        work_window: self.calc_window(),
+                        trend_overlay: self.stability_trend_overlay,
                     }),
                 )
             }
@@ -2175,10 +2412,10 @@ impl WorkbenchState {
     pub fn reset_viewport(&mut self) {
         let mut t_min = i64::MAX;
         let mut t_max = i64::MIN;
-        for (entry, loaded) in self.session.sources.iter().zip(self.loaded.iter()) {
-            if loaded.meta.row_count > 0 {
-                t_min = t_min.min(loaded.meta.t_min_ms + entry.offset_ms);
-                t_max = t_max.max(loaded.meta.t_max_ms + entry.offset_ms);
+        for entry in self.session.sources.iter() {
+            if let Some((lo, hi)) = entry.plot_span() {
+                t_min = t_min.min(lo);
+                t_max = t_max.max(hi);
             }
         }
         if t_min < t_max {
@@ -2193,26 +2430,19 @@ impl WorkbenchState {
         let mut y1_loaded = Vec::new();
         let mut y2_loaded = Vec::new();
 
-        let source_pairs: Vec<(PathBuf, String, i64, YAxisSlot)> = self
-            .session
-            .sources
-            .iter()
-            .zip(self.loaded.iter())
-            .flat_map(|(entry, loaded)| {
-                entry.visible_columns.iter().filter_map(move |(cid, cfg)| {
-                    if cfg.visible {
-                        Some((
-                            loaded.active_parquet.clone(),
-                            cid.clone(),
-                            entry.offset_ms,
-                            cfg.y_axis,
-                        ))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
+        let mut source_pairs: Vec<(PathBuf, String, i64, YAxisSlot)> = Vec::new();
+        for (entry, loaded) in self.session.sources.iter().zip(self.loaded.iter()) {
+            for (cid, cfg) in &entry.visible_columns {
+                if !cfg.visible {
+                    continue;
+                }
+                source_pairs.extend(
+                    column_chunks(entry, loaded, cid)
+                        .into_iter()
+                        .map(|c| (c.parquet_path, c.col_id, c.display_offset_ms, cfg.y_axis)),
+                );
+            }
+        }
 
         for (pq, cid, offset_ms, slot) in source_pairs {
             if let (Ok(ts), Ok(vs)) = (
@@ -2272,24 +2502,16 @@ impl WorkbenchState {
     }
 
     pub fn ensure_table_page(&mut self) {
-        let Some(loaded) = self.loaded.get(self.table_source_idx) else {
-            self.cached_table_page = None;
-            return;
-        };
-        let offset_ms = self
-            .session
-            .sources
-            .get(self.table_source_idx)
-            .map(|s| s.offset_ms)
-            .unwrap_or(0);
-        if let Ok(page) = ColumnLruCache::read_table_page(
-            &loaded.active_parquet,
-            self.table_page_start,
-            50,
-            offset_ms,
+        let page = match (
+            self.session.sources.get(self.table_source_idx),
+            self.loaded.get(self.table_source_idx),
         ) {
-            self.cached_table_page = Some(page);
-        }
+            (Some(entry), Some(loaded)) => {
+                read_spliced_table_page(entry, loaded, self.table_page_start, 50).ok()
+            }
+            _ => None,
+        };
+        self.cached_table_page = page;
     }
 
     pub fn export_active_csv(&mut self, output_path: &Path) -> Result<u64> {
@@ -2300,7 +2522,39 @@ impl WorkbenchState {
             .loaded
             .get(idx)
             .ok_or_else(|| anyhow::anyhow!("没有可导出的数据源"))?;
-        export_parquet_to_csv(&loaded.active_parquet, output_path)
+        if loaded.segments.len() == 1 {
+            return export_parquet_to_csv(&loaded.segments[0].active_parquet, output_path);
+        }
+        // Spliced source: export every segment on its own, then concatenate in strip order
+        // so the CSV follows the same chronology as the plot.
+        let tmp_dir = std::env::temp_dir().join(format!("myplot-export-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let mut total = 0u64;
+        let mut out_text = String::new();
+        let mut header_written = false;
+        let mut order: Vec<usize> = (0..loaded.segments.len()).collect();
+        order.sort_by_key(|&i| loaded.segments[i].meta.t_min_ms);
+        for seg_idx in order {
+            let seg = &loaded.segments[seg_idx];
+            let part = tmp_dir.join(format!("seg{seg_idx}.csv"));
+            total += export_parquet_to_csv(&seg.active_parquet, &part)?;
+            let text = std::fs::read_to_string(&part)?;
+            for (line_no, line) in text.lines().enumerate() {
+                if line_no == 0 {
+                    if !header_written {
+                        out_text.push_str(line);
+                        out_text.push('\n');
+                        header_written = true;
+                    }
+                    continue;
+                }
+                out_text.push_str(line);
+                out_text.push('\n');
+            }
+        }
+        std::fs::write(output_path, out_text)?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(total)
     }
 
     /// Cheap structural fingerprint of everything the plot canvas paints.
@@ -2324,8 +2578,13 @@ impl WorkbenchState {
         for (entry, loaded) in self.session.sources.iter().zip(self.loaded.iter()) {
             entry.source_id.hash(&mut h);
             entry.offset_ms.hash(&mut h);
-            entry.raw_fingerprint.hash(&mut h);
-            loaded.active_parquet.hash(&mut h);
+            entry.segments.len().hash(&mut h);
+            for (idx, sess_seg) in entry.segments.iter().enumerate() {
+                sess_seg.display_offset_ms.hash(&mut h);
+                if let Some(seg) = loaded.segments.get(idx) {
+                    seg.active_parquet.hash(&mut h);
+                }
+            }
             entry.visible_columns.len().hash(&mut h);
             for (cid, cfg) in &entry.visible_columns {
                 cid.hash(&mut h);
@@ -2374,6 +2633,10 @@ impl WorkbenchState {
                     continue;
                 }
                 let key = SeriesKey::source(entry.source_id.clone(), col.col_id.clone());
+                let chunks = column_chunks(entry, loaded, &col.col_id);
+                if chunks.is_empty() {
+                    continue;
+                }
                 out.push(SeriesMetaLite {
                     selected: selected.as_ref() == Some(&key),
                     key,
@@ -2384,10 +2647,7 @@ impl WorkbenchState {
                         .get(&col.col_id)
                         .cloned()
                         .or_else(|| col.unit.clone()),
-                    parquet_path: loaded.active_parquet.clone(),
-                    col_id: col.col_id.clone(),
-                    offset_ms: entry.offset_ms,
-                    median_dt_ms: loaded.meta.median_dt_ms,
+                    chunks,
                     y_axis: cfg.y_axis,
                     color_hex: cfg.color_hex.clone(),
                     dashed: cfg.dashed,
@@ -2406,10 +2666,15 @@ impl WorkbenchState {
                 legend_label: layer.display_name.clone(),
                 short_label: layer.display_name.clone(),
                 unit: layer.unit.clone(),
-                parquet_path: layer.parquet_path.clone(),
-                col_id: layer.col_id.clone(),
-                offset_ms: 0,
-                median_dt_ms: 1000,
+                chunks: vec![SeriesChunk {
+                    parquet_path: layer.parquet_path.clone(),
+                    col_id: layer.col_id.clone(),
+                    display_offset_ms: 0,
+                    median_dt_ms: 1000,
+                    raw_t_start_ms: 0,
+                    raw_t_end_ms: 0,
+                    label: String::new(),
+                }],
                 y_axis: layer.y_axis,
                 color_hex: layer.color_hex.clone(),
                 dashed: layer.dashed,
@@ -2417,6 +2682,366 @@ impl WorkbenchState {
             });
         }
         out
+    }
+
+    /// Gap laid between spliced segments: ~2% of the current X span, never 0.
+    pub fn segment_gap_ms(&self) -> i64 {
+        ((self.viewport.x_span_ms().max(1) as f64) * 0.02)
+            .round()
+            .max(1.0) as i64
+    }
+
+    /// One display window covering every source (segment shifts already folded in).
+    pub fn total_strip_span(&self) -> Option<(i64, i64)> {
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for entry in &self.session.sources {
+            if let Some((a, b)) = entry.plot_span() {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Read-only wave query for the AI control plane: statistics + M4-sampled points.
+    ///
+    /// Reads every segment of the source on the display clock, so a spliced source answers
+    /// as one strip while each sample still carries its true recording.
+    pub fn query_series(
+        &mut self,
+        source_id: &SourceId,
+        col_id: &str,
+        window: Option<TimeWindow>,
+        max_points: usize,
+    ) -> Result<myplot_contract::SeriesQueryResult> {
+        let idx = self
+            .session
+            .sources
+            .iter()
+            .position(|s| &s.source_id == source_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown source_id: {}", source_id.0))?;
+        let chunks = column_chunks(&self.session.sources[idx], &self.loaded[idx], col_id);
+        if chunks.is_empty() {
+            return Err(anyhow::anyhow!("column not found: {col_id}"));
+        }
+        let max_points = max_points.clamp(1, 2000);
+
+        let mut ts: Vec<i64> = Vec::new();
+        let mut vs: Vec<f64> = Vec::new();
+        for chunk in &chunks {
+            let Ok(chunk_ts) = self.cache.get_timestamps(&chunk.parquet_path) else {
+                continue;
+            };
+            let Ok(chunk_vs) = self.cache.get_column(&chunk.parquet_path, &chunk.col_id) else {
+                continue;
+            };
+            for (t, v) in chunk_ts.iter().zip(chunk_vs.iter()) {
+                let dt = t.saturating_add(chunk.display_offset_ms);
+                if let Some(w) = window {
+                    if dt < w.t_start_ms || dt > w.t_end_ms {
+                        continue;
+                    }
+                }
+                ts.push(dt);
+                vs.push(*v);
+            }
+        }
+        if ts.is_empty() {
+            return Err(anyhow::anyhow!("区间内没有采样点"));
+        }
+
+        let mut out = myplot_contract::SeriesQueryResult {
+            source_id: source_id.clone(),
+            col_id: col_id.to_string(),
+            window,
+            count: ts.len(),
+            valid_count: 0,
+            null_count: 0,
+            min: None,
+            max: None,
+            mean: None,
+            std: None,
+            p01: None,
+            p99: None,
+            points: Vec::new(),
+        };
+
+        let mut valid: Vec<f64> = vs.iter().copied().filter(|v| v.is_finite()).collect();
+        out.valid_count = valid.len();
+        out.null_count = out.count.saturating_sub(out.valid_count);
+        if !valid.is_empty() {
+            let lo = *valid
+                .iter()
+                .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(&0.0);
+            let hi = *valid
+                .iter()
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(&0.0);
+            let mean = valid.iter().sum::<f64>() / valid.len() as f64;
+            let var = valid.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
+                / valid.len() as f64;
+            out.min = Some(lo);
+            out.max = Some(hi);
+            out.mean = Some(mean);
+            out.std = Some(var.sqrt());
+            // Percentiles without a full sort: two selection passes.
+            let p01 = ((valid.len() as f64 - 1.0) * 0.01).round().max(0.0) as usize;
+            let p99 = ((valid.len() as f64 - 1.0) * 0.99).round().max(0.0) as usize;
+            let (_, p01_ref, _) = valid.select_nth_unstable_by(p01, |a, b| {
+                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.p01 = Some(*p01_ref);
+            let (_, p99_ref, _) = valid.select_nth_unstable_by(p99, |a, b| {
+                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.p99 = Some(*p99_ref);
+        }
+
+        // M4 keeps spikes and zero drift visible instead of averaging them away.
+        let median_dt = chunks
+            .iter()
+            .map(|c| c.median_dt_ms.max(1))
+            .min()
+            .unwrap_or(1);
+        let buckets = (max_points / 4).max(8);
+        let segments = m4_downsample(
+            &ts,
+            &vs,
+            0,
+            *ts.first().unwrap_or(&0),
+            *ts.last().unwrap_or(&0),
+            buckets,
+            median_dt * 2,
+        );
+        for seg in segments {
+            for pt in seg.points {
+                out.points.push((pt.t_ms, pt.value));
+            }
+        }
+        out.points.truncate(max_points);
+        Ok(out)
+    }
+
+    /// Seam positions of every spliced source, as normalized X + the recording's short date.
+    /// The canvas paints a thin dashed rule here and labels it (`12.16 | 12.17`).
+    pub fn segment_seams(&self, viewport: &ViewportState) -> Vec<(f64, String)> {
+        let mut out = Vec::new();
+        for entry in &self.session.sources {
+            for (idx, seg) in entry.segments.iter().enumerate() {
+                if idx == 0 {
+                    continue;
+                }
+                let offset = entry.offset_ms.saturating_add(seg.display_offset_ms);
+                let x = viewport.time_to_norm_x(seg.raw_t_start_ms.saturating_add(offset));
+                if x > 0.0 && x < 1.0 {
+                    out.push((x, format_epoch_ms_md(seg.raw_t_start_ms)));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
+
+    /// Chips for the per-source segment bar (date label + shift, in strip order).
+    pub fn segment_chips(&self, source_idx: usize) -> Vec<SegmentChip> {
+        let Some(entry) = self.session.sources.get(source_idx) else {
+            return Vec::new();
+        };
+        entry
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| SegmentChip {
+                index: idx,
+                date_label: format_epoch_ms_md(seg.raw_t_start_ms),
+                label: seg.display_name.clone(),
+                offset_ms: seg.display_offset_ms,
+                row_count: seg.row_count,
+            })
+            .collect()
+    }
+
+    /// Splice a new recording onto an existing source.
+    ///
+    /// Columns are aligned by normalized parameter name, the recording is laid after the
+    /// current strip end with a small gap, and nothing is ever merged into one Parquet.
+    /// Returns the number of parameters that aligned.
+    pub fn attach_segment_to_source(
+        &mut self,
+        source_idx: usize,
+        opts: IngestOptions,
+    ) -> Result<usize> {
+        if source_idx >= self.session.sources.len() || source_idx >= self.loaded.len() {
+            return Err(anyhow::anyhow!("目标数据源不存在"));
+        }
+        let outcome = self.registry.ingest_cached(&self.paths, &opts, None)?;
+        let meta = outcome.meta;
+
+        let mut column_map: BTreeMap<String, String> = BTreeMap::new();
+        for canonical in &self.loaded[source_idx].meta.columns {
+            if canonical.normalized_key.is_empty() {
+                continue;
+            }
+            if let Some(src) = meta
+                .columns
+                .iter()
+                .find(|c| c.normalized_key == canonical.normalized_key)
+            {
+                column_map.insert(canonical.col_id.clone(), src.col_id.clone());
+            }
+        }
+        if column_map.is_empty() {
+            return Err(anyhow::anyhow!(
+                "「{}」与目标数据源没有可对齐的参数列",
+                meta.display_name
+            ));
+        }
+        let aligned = column_map.len();
+        let gap_ms = self.segment_gap_ms();
+        let display_name = segment_display_name(&meta);
+
+        self.session.sources[source_idx]
+            .segments
+            .push(SourceSegment {
+                segment_id: Uuid::new_v4().to_string(),
+                display_name: display_name.clone(),
+                ingest: opts,
+                raw_fingerprint: meta.fingerprint.clone(),
+                raw_t_start_ms: meta.t_min_ms,
+                raw_t_end_ms: meta.t_max_ms,
+                row_count: meta.row_count,
+                median_dt_ms: meta.median_dt_ms,
+                display_offset_ms: 0,
+                column_map: column_map.clone(),
+            });
+        self.loaded[source_idx].segments.push(LoadedSegment {
+            meta: meta.clone(),
+            active_parquet: meta.raw_parquet_path.clone(),
+            cleaned_columns: HashSet::new(),
+            column_map,
+        });
+
+        // Session and runtime segment lists must stay index-aligned: reorder + re-stitch
+        // through the one function that touches both.
+        self.recompact_source_segments(source_idx, gap_ms);
+        self.reapply_cleaning(source_idx)?;
+        self.reset_viewport();
+        self.auto_scale_y();
+        let count = self.session.sources[source_idx].segments.len();
+        self.status_message = Some(format!(
+            "已把「{}」拼接到数据源 · 共 {} 段 · {} 个参数对齐",
+            meta.display_name, count, aligned
+        ));
+        Ok(aligned)
+    }
+
+    /// Delete one result card AND the curves it produced.
+    ///
+    /// Removing only the record leaves "ghost" curves on the canvas: the plot keeps painting
+    /// derived layers whose card no longer exists, and they cannot be turned off from the UI.
+    pub fn drop_result_card(&mut self, step_idx: usize) -> usize {
+        if step_idx >= self.calc_steps.len() {
+            return 0;
+        }
+        let removed = self.calc_steps.remove(step_idx);
+        let mut dropped = 0usize;
+        for layer in &removed.result.derived_layers {
+            self.cache.invalidate_file(&layer.parquet_path);
+            if self.session.derived_layers.iter().any(|l| l.run_id == layer.run_id) {
+                self.session.derived_layers.retain(|l| l.run_id != layer.run_id);
+                dropped += 1;
+            }
+        }
+        self.refresh_stale_derived_flags();
+        dropped
+    }
+
+    /// Clear every result card together with every curve they produced.
+    pub fn clear_result_cards(&mut self) -> usize {
+        let mut dropped = 0usize;
+        for step in std::mem::take(&mut self.calc_steps) {
+            for layer in &step.result.derived_layers {
+                self.cache.invalidate_file(&layer.parquet_path);
+                if self.session.derived_layers.iter().any(|l| l.run_id == layer.run_id) {
+                    self.session.derived_layers.retain(|l| l.run_id != layer.run_id);
+                    dropped += 1;
+                }
+            }
+        }
+        self.refresh_stale_derived_flags();
+        dropped
+    }
+
+    /// Splice `path` onto `source_idx` with auto-detected header / time column.
+    pub fn quick_attach_segment(&mut self, source_idx: usize, path: &Path) -> Result<usize> {
+        let preview = self.registry.preview(path, None)?;
+        let opts = IngestOptions {
+            path: path.to_path_buf(),
+            sheet_name: preview.selected_sheet,
+            header_row: preview.detected_header_row,
+            time_col: preview.detected_time_col,
+            delimiter: preview.detected_delimiter,
+            ..Default::default()
+        };
+        self.attach_segment_to_source(source_idx, opts)
+    }
+
+    /// Lay the segments of one source end to end (`gap_ms` apart) on the display clock.
+    ///
+    /// `session.segments` and `loaded.segments` are two views of the same recordings, so
+    /// both are permuted by the SAME chronologic order — never one without the other.
+    pub fn recompact_source_segments(&mut self, source_idx: usize, gap_ms: i64) {
+        if source_idx >= self.session.sources.len() || source_idx >= self.loaded.len() {
+            return;
+        }
+        let order: Vec<usize> = {
+            let segs = &self.session.sources[source_idx].segments;
+            let mut order: Vec<usize> = (0..segs.len()).collect();
+            order.sort_by_key(|&i| (segs[i].raw_t_start_ms, segs[i].raw_t_end_ms));
+            order
+        };
+        reorder_by(&mut self.session.sources[source_idx].segments, &order);
+        reorder_by(&mut self.loaded[source_idx].segments, &order);
+        self.session.sources[source_idx].recompact_segments(gap_ms);
+        self.refresh_stale_derived_flags();
+    }
+
+    /// Nudge one segment's display shift (the dock's ±1s / ±0.1s buttons).
+    pub fn nudge_segment_offset(&mut self, source_idx: usize, seg_idx: usize, delta_ms: i64) -> i64 {
+        let current = self
+            .session
+            .sources
+            .get(source_idx)
+            .and_then(|s| s.segments.get(seg_idx))
+            .map(|s| s.display_offset_ms);
+        match current {
+            Some(cur) => self.set_segment_offset(source_idx, seg_idx, cur.saturating_add(delta_ms)),
+            None => 0,
+        }
+    }
+
+    /// Set one segment's display shift outright (drag). The viewport only re-fits when the
+    /// strip no longer fits, so mid-drag zoom stays where the user put it.
+    pub fn set_segment_offset(&mut self, source_idx: usize, seg_idx: usize, offset_ms: i64) -> i64 {
+        let Some(seg) = self
+            .session
+            .sources
+            .get_mut(source_idx)
+            .and_then(|s| s.segments.get_mut(seg_idx))
+        else {
+            return 0;
+        };
+        seg.display_offset_ms = offset_ms;
+        let now = seg.display_offset_ms;
+        self.refresh_stale_derived_flags();
+        if let Some((lo, hi)) = self.total_strip_span() {
+            if self.viewport.x_start_ms < lo || self.viewport.x_end_ms > hi {
+                self.reset_viewport();
+            }
+        }
+        now
     }
 
     /// Point the Data-Cleaning drawer at `src_idx` (clearing the multi-column target on switch).
@@ -2512,6 +3137,203 @@ fn cleaning_output_column(op: &CleaningOp) -> Option<(String, Option<String>)> {
 }
 
 /// Compact `Δt` rendering for the box-selection stat bar (`12.4s` / `3m 04.0s`).
+/// Reorder both copies of a segment list with one chronologic permutation.
+fn reorder_by<T: Clone>(items: &mut Vec<T>, order: &[usize]) {
+    if items.len() != order.len() {
+        return;
+    }
+    let snapshot: Vec<T> = items.clone();
+    *items = order.iter().map(|&i| snapshot[i].clone()).collect();
+}
+
+fn demo_segment(opts: &IngestOptions, meta: &SourceMeta, display_offset_ms: i64) -> SourceSegment {
+    SourceSegment {
+        segment_id: Uuid::new_v4().to_string(),
+        display_name: segment_display_name(meta),
+        ingest: opts.clone(),
+        raw_fingerprint: meta.fingerprint.clone(),
+        raw_t_start_ms: meta.t_min_ms,
+        raw_t_end_ms: meta.t_max_ms,
+        row_count: meta.row_count,
+        median_dt_ms: meta.median_dt_ms,
+        display_offset_ms,
+        column_map: BTreeMap::new(),
+    }
+}
+
+/// Boundary-ruler label for a recording: `9.03 第二班` style, trimmed to stay readable.
+fn segment_display_name(meta: &SourceMeta) -> String {
+    let date = format_epoch_ms_md(meta.t_min_ms);
+    let stem = meta
+        .display_name
+        .split(['/', '\\'])
+        .next_back()
+        .unwrap_or(&meta.display_name)
+        .trim()
+        .to_string();
+    let stem: String = stem.chars().take(14).collect();
+    if stem.is_empty() || stem == date {
+        date
+    } else {
+        format!("{date} {stem}")
+    }
+}
+
+/// Translate one cleaning step onto a segment's own column names. Returns `false` when the
+/// recording does not carry the column the step needs — such a step simply cannot run there.
+fn translate_op(op: &mut CleaningOp, seg: &LoadedSegment) -> bool {
+    match op {
+        CleaningOp::SubnormalToZero { columns, .. } | CleaningOp::ClampNegativeZero { columns } => {
+            let had = !columns.is_empty();
+            columns.retain_mut(|c| translate_name(seg, c));
+            !had || !columns.is_empty()
+        }
+        CleaningOp::TrimEdges { .. } => true,
+        CleaningOp::BoundsFilter { column, .. } => translate_name(seg, column),
+        CleaningOp::RollingFilter {
+            column, output_col, ..
+        } => {
+            if !translate_name(seg, column) {
+                return false;
+            }
+            if let Some(out) = output_col.as_mut() {
+                let _ = translate_name(seg, out);
+            }
+            true
+        }
+        CleaningOp::SpikeRemoval { column, .. } => translate_name(seg, column),
+        CleaningOp::DerivedArithmetic {
+            output_col,
+            left_col,
+            right_col,
+            ..
+        } => {
+            if !translate_name(seg, left_col) {
+                return false;
+            }
+            if let Some(right) = right_col.as_mut() {
+                if !translate_name(seg, right) {
+                    return false;
+                }
+            }
+            let _ = translate_name(seg, output_col);
+            true
+        }
+        CleaningOp::DerivedDiff {
+            output_col, column, ..
+        } => {
+            if !translate_name(seg, column) {
+                return false;
+            }
+            let _ = translate_name(seg, output_col);
+            true
+        }
+        CleaningOp::DerivedIntegral {
+            output_col, column, ..
+        } => {
+            if !translate_name(seg, column) {
+                return false;
+            }
+            let _ = translate_name(seg, output_col);
+            true
+        }
+    }
+}
+
+/// Canonical column name -> the name this segment stores (identity when unchanged).
+fn translate_name(seg: &LoadedSegment, name: &mut String) -> bool {
+    if let Some(target) = seg.column_map.get(name) {
+        *name = target.clone();
+        return true;
+    }
+    seg.meta.columns.iter().any(|c| &c.col_id == name)
+}
+
+/// One pipeline per segment: same operations, this recording's own column names.
+fn translate_cleaning(pipeline: &CleaningPipeline, seg: &LoadedSegment) -> CleaningPipeline {
+    let mut out = CleaningPipeline {
+        steps: Vec::with_capacity(pipeline.steps.len()),
+    };
+    for step in &pipeline.steps {
+        if !step.enabled {
+            out.steps.push(step.clone());
+            continue;
+        }
+        let mut translated = step.clone();
+        if translate_op(&mut translated.op, seg) {
+            out.steps.push(translated);
+        }
+    }
+    out
+}
+
+/// Table page that walks every segment as one continuous table.
+fn read_spliced_table_page(
+    entry: &SourceSessionEntry,
+    loaded: &LoadedSource,
+    start_row: usize,
+    limit: usize,
+) -> Result<TablePage> {
+    let total_rows: u64 = loaded.segments.iter().map(|s| s.meta.row_count).sum();
+    let mut order: Vec<usize> = (0..loaded.segments.len()).collect();
+    order.sort_by_key(|&i| loaded.segments[i].meta.t_min_ms);
+
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut remaining = limit;
+    let mut cursor = start_row;
+    for seg_idx in order {
+        if remaining == 0 {
+            break;
+        }
+        let seg = &loaded.segments[seg_idx];
+        let rows_in = seg.meta.row_count as usize;
+        if cursor >= rows_in {
+            cursor -= rows_in;
+            continue;
+        }
+        let offset_ms = entry.offset_ms.saturating_add(
+            entry
+                .segments
+                .get(seg_idx)
+                .map(|s| s.display_offset_ms)
+                .unwrap_or(0),
+        );
+        let take = remaining.min(rows_in - cursor);
+        let page = ColumnLruCache::read_table_page(&seg.active_parquet, cursor, take, offset_ms)?;
+        if columns.is_empty() {
+            columns = page.columns.clone();
+        }
+        // A spliced recording may name its columns differently: project its cells onto the
+        // canonical header so one table stays readable across the seam.
+        let projection: Vec<Option<usize>> = columns
+            .iter()
+            .map(|h| {
+                let stored = seg.column_for(h);
+                page.columns.iter().position(|c| c == stored)
+            })
+            .collect();
+        for row in page.rows {
+            let cells = projection
+                .iter()
+                .map(|idx| {
+                    idx.and_then(|i| row.get(i).cloned())
+                        .unwrap_or_else(|| "—".to_string())
+                })
+                .collect();
+            rows.push(cells);
+        }
+        remaining -= take;
+        cursor = 0;
+    }
+    Ok(TablePage {
+        columns,
+        total_rows,
+        start_row: start_row as u64,
+        rows,
+    })
+}
+
 pub fn format_duration_ms(duration_ms: i64) -> String {
     let secs = (duration_ms.max(0) as f64) / 1000.0;
     if secs >= 3600.0 {
@@ -2533,19 +3355,23 @@ pub fn parse_manual_pairs(raw: &str) -> Result<Vec<ManualPoint>> {
         if trimmed.is_empty() {
             continue;
         }
+        // Excel two-column paste carries BOM/CR and often a header row; drop a row whose
+        // first cell is not a number instead of failing the whole paste.
         let parts: Vec<&str> = trimmed
+            .trim_start_matches('\u{feff}')
             .split([',', '，', '\t', ' '])
             .filter(|s| !s.is_empty())
             .collect();
         if parts.len() < 2 {
             anyhow::bail!("手动数据格式错误: \"{trimmed}\"，请使用 `a, b`（如 `45.0, 0.02; 47.0, 0.09`）");
         }
-        let x: f64 = parts[0]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("无法解析温度值 a: \"{}\"", parts[0]))?;
-        let y: f64 = parts[1]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("无法解析信号值 b: \"{}\"", parts[1]))?;
+        let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) else {
+            // A header like `a\tb` or `温度\t信号` is a label, not a data error.
+            if pts.is_empty() && (parts[0].parse::<f64>().is_err() || parts[1].parse::<f64>().is_err()) {
+                continue;
+            }
+            anyhow::bail!("无法解析数值: \"{}\"", trimmed);
+        };
         pts.push(ManualPoint { x, y, label: None });
     }
     if pts.len() < 3 {
@@ -2632,6 +3458,181 @@ mod interaction_tests {
 
     fn fresh_state(roots: &TempRoots) -> WorkbenchState {
         WorkbenchState::initialize_with_paths(roots.paths(), &[])
+    }
+
+    fn step(id: &str, op: CleaningOp) -> CleaningStep {
+        CleaningStep {
+            id: id.to_string(),
+            enabled: true,
+            label: id.to_string(),
+            op,
+        }
+    }
+
+    /// Excel two-column paste: a header row and CR/BOM noise must not abort the paste.
+    #[test]
+    fn manual_pairs_accept_excel_two_column_paste() {
+        let raw = "\u{feff}a\tb\r\n45,0.02\r\n47.5\t0.09\r\n50 0.13\r\n";
+        let pts = parse_manual_pairs(raw).expect("excel paste");
+        assert_eq!(pts.len(), 3, "header row is not a data point");
+        assert!((pts[0].x - 45.0).abs() < 1e-9 && (pts[0].y - 0.02).abs() < 1e-9);
+        assert!((pts[2].x - 50.0).abs() < 1e-9 && (pts[2].y - 0.13).abs() < 1e-9);
+        // A broken data row still reports a real error instead of being silently dropped.
+        assert!(parse_manual_pairs("45,0.02\nbad,row\n47,0.09\n50,0.13").is_err());
+    }
+
+    /// The drawer's scope switcher decides which window the algorithm actually sees.
+    #[test]
+    fn calc_scope_switcher_resolves_the_expected_window() {
+        let roots = TempRoots::new("calc-scope");
+        let mut st = fresh_state(&roots);
+        st.viewport.x_start_ms = 1_000;
+        st.viewport.x_end_ms = 9_000;
+        st.session.work_window = Some(TimeWindow::normalized(3_000, 5_000));
+
+        st.calc_scope = CalcScope::Full;
+        assert!(st.calc_window().is_none());
+        st.calc_scope = CalcScope::Viewport;
+        let w = st.calc_window().expect("viewport window");
+        assert_eq!((w.t_start_ms, w.t_end_ms), (1_000, 9_000));
+        st.calc_scope = CalcScope::WorkWindow;
+        let w = st.calc_window().expect("work window");
+        assert_eq!((w.t_start_ms, w.t_end_ms), (3_000, 5_000));
+
+        // 「框选区间」 without a frame degrades to the viewport instead of the whole series.
+        st.session.work_window = None;
+        let w = st.calc_window().expect("viewport fallback");
+        assert_eq!((w.t_start_ms, w.t_end_ms), (1_000, 9_000));
+    }
+
+    /// A second recording of the SAME device joins the existing source as its own segment:
+    /// no extra source, no merged Parquet, one column set.
+    #[test]
+    fn spliced_recording_joins_the_source_as_its_own_segment() {
+        let roots = TempRoots::new("splice");
+        let mut st = fresh_state(&roots);
+
+        let a = write_segment(&roots, "a.csv", T0_MS, 120, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&a)).expect("import a");
+        let b = write_segment(&roots, "b.csv", T0_MS + 300_000, 120, false, |i| i as f64);
+        let opts_b = ingest_opts(&b);
+
+        let gap_before = st.segment_gap_ms();
+        st.attach_segment_to_source(0, opts_b).expect("splice b");
+
+        assert_eq!(st.session.sources.len(), 1, "splicing must not create a new source");
+        assert_eq!(st.session.sources[0].segments.len(), 2);
+        assert_eq!(st.loaded[0].segments.len(), 2);
+        assert_eq!(
+            st.session.sources[0].segments[0].raw_t_start_ms, T0_MS,
+            "earliest recording anchors the strip"
+        );
+
+        // Segment 2 sits right after segment 1 plus a visible gap, not on its raw clock.
+        let off = st.session.sources[0].offset_ms;
+        let seg1_span = st.session.sources[0].segments[0].plot_span(off);
+        let seg2_span = st.session.sources[0].segments[1].plot_span(off);
+        assert_eq!(
+            seg2_span.0,
+            seg1_span.1 + gap_before,
+            "segment 2 starts one gap after segment 1 ends"
+        );
+
+        let span = st.session.sources[0].plot_span().expect("strip span");
+        assert_eq!(span.0, T0_MS);
+        assert_eq!(span.1, seg2_span.1);
+
+        // Nothing was hard-merged: each segment still reads its own Parquet.
+        let chunks = column_chunks(&st.session.sources[0], &st.loaded[0], "Ramp");
+        assert_eq!(chunks.len(), 2);
+        assert_ne!(
+            chunks[0].parquet_path, chunks[1].parquet_path,
+            "segments must keep independent Parquet files"
+        );
+        assert!(chunks[1].display_offset_ms < 0, "cross-gap clock is folded, not stretched");
+    }
+
+    /// Per-segment micro-adjust moves exactly one recording, and 紧凑衔接 puts it back.
+    #[test]
+    fn segment_nudge_moves_one_recording_and_recompact_restores_the_seam() {
+        let roots = TempRoots::new("seg-nudge");
+        let mut st = fresh_state(&roots);
+        let a = write_segment(&roots, "a.csv", T0_MS, 120, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&a)).expect("import a");
+        let b = write_segment(&roots, "b.csv", T0_MS + 300_000, 120, false, |i| i as f64);
+        st.attach_segment_to_source(0, ingest_opts(&b)).expect("splice b");
+
+        let before = st.session.sources[0].segments[1].display_offset_ms;
+        st.nudge_segment_offset(0, 1, 1_000);
+        assert_eq!(st.session.sources[0].segments[1].display_offset_ms, before + 1_000);
+        assert_eq!(
+            st.session.sources[0].segments[0].display_offset_ms, 0,
+            "other segments stay put"
+        );
+
+        let gap = st.segment_gap_ms();
+        st.recompact_source_segments(0, gap);
+        let off = st.session.sources[0].offset_ms;
+        let s1 = st.session.sources[0].segments[0].plot_span(off);
+        let s2 = st.session.sources[0].segments[1].plot_span(off);
+        assert_eq!(
+            s2.0,
+            s1.1 + gap,
+            "紧凑衔接 lays the second recording exactly one gap after the first"
+        );
+        assert_eq!(st.session.sources[0].segments[0].display_offset_ms, 0);
+    }
+
+    /// Cleaning runs per recording: ops are renamed onto that segment's own column spelling,
+    /// and ops whose column the recording does not carry are dropped instead of failing.
+    #[test]
+    fn cleaning_steps_are_translated_per_segment() {
+        let roots = TempRoots::new("clean-translate");
+        let path = roots.dir.join("b.csv");
+        let mut lines = String::from("Time,Ramp (A),Ambient\n");
+        for i in 0..8 {
+            let t = T0_MS + i * 1000;
+            lines.push_str(&format!("{t},{},22.5\n", i as f64));
+        }
+        std::fs::write(&path, lines).expect("write csv");
+        let meta = {
+            let mut st = fresh_state(&roots);
+            st.ingest_with_options(ingest_opts(&path)).expect("import");
+            st.loaded[0].meta.clone()
+        };
+        let mut seg = LoadedSegment::from_meta(meta);
+        seg.column_map
+            .insert("Ramp".to_string(), "Ramp (A)".to_string());
+
+        let pipeline = CleaningPipeline {
+            steps: vec![
+                step(
+                    "bounds",
+                    CleaningOp::BoundsFilter {
+                        column: "Ramp".into(),
+                        min: Some(-1.0),
+                        max: Some(1_000.0),
+                        action: BoundsAction::SetNull,
+                    },
+                ),
+                step(
+                    "missing",
+                    CleaningOp::SpikeRemoval {
+                        column: "不存在".into(),
+                        method: OutlierMethod::Sigma3,
+                        factor: None,
+                    },
+                ),
+            ],
+        };
+        let translated = translate_cleaning(&pipeline, &seg);
+        assert_eq!(translated.steps.len(), 1, "the step for a missing column is dropped");
+        match &translated.steps[0].op {
+            CleaningOp::BoundsFilter { column, .. } => {
+                assert_eq!(column, "Ramp (A)", "renamed to the recording's own spelling")
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
     }
 
     /// Requirement 1: a genuinely different device keeps a second independent source.

@@ -38,6 +38,11 @@ pub enum IpcCommand {
     ImportSource {
         options: IngestOptions,
     },
+    /// Splice another recording onto an EXISTING source (never merged into one Parquet).
+    AttachSegment {
+        source_id: SourceId,
+        options: IngestOptions,
+    },
     SetOffset {
         source_id: SourceId,
         offset_ms: i64,
@@ -67,6 +72,38 @@ pub enum IpcCommand {
         output_path: PathBuf,
         use_cleaned: bool,
     },
+    /// Read-only wave query: statistics + M4-downsampled points, so an AI can SEE the curve.
+    QuerySeries {
+        source_id: SourceId,
+        col_id: String,
+        window: Option<TimeWindow>,
+        #[serde(default)]
+        max_points: Option<usize>,
+    },
+    /// Move the X viewport to an explicit window (also pins the work window).
+    SetWindow {
+        window: Option<TimeWindow>,
+    },
+}
+
+/// Answer to [`IpcCommand::QuerySeries`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeriesQueryResult {
+    pub source_id: SourceId,
+    pub col_id: String,
+    /// Display window the samples were read from.
+    pub window: Option<TimeWindow>,
+    pub count: usize,
+    pub valid_count: usize,
+    pub null_count: usize,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub mean: Option<f64>,
+    pub std: Option<f64>,
+    pub p01: Option<f64>,
+    pub p99: Option<f64>,
+    /// `(display_t_ms, value)` after M4 downsampling; order follows the strip.
+    pub points: Vec<(i64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,5 +163,8 @@ pub enum IpcEvent {
     },
     Ack {
         message: String,
+    },
+    SeriesData {
+        data: Box<SeriesQueryResult>,
     },
 }

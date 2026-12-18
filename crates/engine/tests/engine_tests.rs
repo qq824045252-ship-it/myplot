@@ -137,6 +137,7 @@ fn end_to_end_clean_and_all_four_calcs_plus_plugin() {
             active_parquet: clean_a.cleaned_parquet_path.clone(),
             offset_ms: 0,
             median_dt_ms: 1000,
+            segments: Vec::new(),
         },
     );
     ctx.sources.insert(
@@ -146,6 +147,7 @@ fn end_to_end_clean_and_all_four_calcs_plus_plugin() {
             active_parquet: out_b.meta.raw_parquet_path.clone(),
             offset_ms: 5000,
             median_dt_ms: 5000,
+            segments: Vec::new(),
         },
     );
 

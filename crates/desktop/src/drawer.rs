@@ -138,6 +138,7 @@ fn calc_algorithm_label(tab: CalcTab) -> &'static str {
         CalcTab::CumCompare => "累计比对",
         CalcTab::Correlation => "相关系数",
         CalcTab::Deviation => "偏差分析",
+        CalcTab::Stability => "稳态与零漂",
         CalcTab::Plugin => "外部插件",
     }
 }
@@ -1404,6 +1405,7 @@ impl MyPlotWorkbench {
             .and_then(|id| st.session.sources.iter().find(|s| &s.source_id == id))
             .map(|s| s.offset_ms)
             .unwrap_or(0);
+        let calc_scope = st.calc_scope;
         let work_label = match st.session.work_window {
             Some(w) => format!(
                 "{} — {}",
@@ -1452,6 +1454,8 @@ impl MyPlotWorkbench {
         let segments = st.session.segments.clone();
         let corr_method = st.corr_method;
         let corr_selected = st.corr_selected_keys.clone();
+        let stability_selected = st.stability_keys.clone();
+        let stability_overlay = st.stability_trend_overlay;
         let plugins: Vec<(String, String)> = st
             .plugins
             .iter()
@@ -1473,6 +1477,10 @@ impl MyPlotWorkbench {
             CalcTab::Deviation => {
                 st.needs_x2_lock_for_keys(&[dev_test_key.as_ref(), dev_ref_key.as_ref()])
             }
+            CalcTab::Stability => {
+                let refs: Vec<Option<&SeriesKey>> = stability_selected.iter().map(Some).collect();
+                st.needs_x2_lock_for_keys(&refs)
+            }
             _ => false,
         };
 
@@ -1481,13 +1489,19 @@ impl MyPlotWorkbench {
         drop(st);
 
         // 1. Algorithm dropdown options (clean vertical dropdown, identical to Data Cleaning!)
+        // 「外部插件」 is only offered when a plugin is actually installed: an empty
+        // entry that can only fail is worse than no entry.
+        let has_plugins = !plugins.is_empty();
         let algo_opts: Vec<_> = [
             CalcTab::TempComp,
             CalcTab::CumCompare,
             CalcTab::Correlation,
             CalcTab::Deviation,
-            CalcTab::Plugin,
+            CalcTab::Stability,
         ]
+        .into_iter()
+        .chain(has_plugins.then_some(CalcTab::Plugin))
+        .collect::<Vec<_>>()
         .into_iter()
         .map(|tab| {
             let sel = tab == calc_tab;
@@ -2154,6 +2168,123 @@ impl MyPlotWorkbench {
                 )
                 .into_any_element(),
 
+            CalcTab::Stability => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(p.on_surface_muted)
+                                .child(format!("参与参数 ({} 项)", stability_selected.len())),
+                        )
+                        .child(step_btn(
+                            "stab-sync-vis",
+                            "同步左侧已选曲线",
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                let mut st = this.state.lock().unwrap();
+                                st.stability_keys =
+                                    st.checked_curves().into_iter().map(|c| c.key).collect();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("stab-col-picker")
+                        .max_h(px(150.0))
+                        .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .rounded(px(4.0))
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(p.border)
+                        .p(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(choices.iter().enumerate().map(|(i, (k, lbl))| {
+                            let is_sel = stability_selected.contains(k);
+                            let kc = k.clone();
+                            let cid = SharedString::from(format!("stab-pick-{i}"));
+                            div()
+                                .id(cid)
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .bg(if is_sel {
+                                    p.primary_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .text_color(if is_sel {
+                                    p.on_primary_soft
+                                } else {
+                                    p.on_surface_muted
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut st = this.state.lock().unwrap();
+                                    if let Some(pos) =
+                                        st.stability_keys.iter().position(|x| x == &kc)
+                                    {
+                                        st.stability_keys.remove(pos);
+                                    } else {
+                                        st.stability_keys.push(kc.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if is_sel { "☑" } else { "☐" })
+                                .child(lbl.clone())
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_color(p.on_surface_muted)
+                                .child("叠加趋势基准线 (最小二乘)"),
+                        )
+                        .child(
+                            div()
+                                .id("stab-overlay-tog")
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(if stability_overlay { p.primary } else { p.canvas })
+                                .border_1()
+                                .border_color(if stability_overlay {
+                                    p.primary
+                                } else {
+                                    p.border_strong
+                                })
+                                .text_color(p.on_primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut st = this.state.lock().unwrap();
+                                    st.stability_trend_overlay = !st.stability_trend_overlay;
+                                    cx.notify();
+                                }))
+                                .child(if stability_overlay { "✓" } else { "" }),
+                        ),
+                )
+                .into_any_element(),
+
             CalcTab::Deviation => {
                 let opts_test = make_series_opts(dev_test_key, |s, k| s.dev_test_key = Some(k));
                 let opts_ref = make_series_opts(dev_ref_key, |s, k| s.dev_ref_key = Some(k));
@@ -2327,6 +2458,36 @@ impl MyPlotWorkbench {
                             }),
                     ),
             )
+            // Calculation scope: which time range the running algorithm sees.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children([
+                        (CalcScope::Viewport, "当前视口"),
+                        (CalcScope::WorkWindow, "框选区间"),
+                        (CalcScope::Full, "全量"),
+                    ]
+                    .into_iter()
+                    .map(|(scope, lbl)| {
+                        let sel = scope == calc_scope;
+                        seg_tab_primary(
+                            match scope {
+                                CalcScope::Viewport => "calc-scope-viewport",
+                                CalcScope::WorkWindow => "calc-scope-window",
+                                CalcScope::Full => "calc-scope-full",
+                            },
+                            lbl,
+                            sel,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.lock().unwrap().calc_scope = scope;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
             // Cross-source X2 lock warning
             .when(needs_lock_warning, |el| {
                 el.child(
@@ -2471,7 +2632,7 @@ impl MyPlotWorkbench {
                             p,
                             cx.listener(|this, _, _, cx| {
                                 let mut st = this.state.lock().unwrap();
-                                st.calc_steps.clear();
+                                st.clear_result_cards();
                                 st.last_calc_result = None;
                                 cx.notify();
                             }),
@@ -2563,6 +2724,8 @@ fn render_calc_step_card(
     let res = &step.result;
     let tog_id = SharedString::from(format!("calc-step-tog-{idx}"));
     let del_id = SharedString::from(format!("calc-step-del-{idx}"));
+    let copy_id = SharedString::from(format!("calc-step-copy-{idx}"));
+    let apply_id = SharedString::from(format!("calc-step-apply-{idx}"));
 
     div()
         .rounded(px(6.0))
@@ -2651,6 +2814,78 @@ fn render_calc_step_card(
                             )
                         })
                         .child(
+                            // Copy the whole finding as plain text: formula/coefficients,
+                            // R², key metrics and the segment table survive a paste.
+                            div()
+                                .id(copy_id)
+                                .cursor_pointer()
+                                .text_color(p.on_surface_subtle)
+                                .hover(|s| s.text_color(p.primary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let text = {
+                                        let st = this.state.lock().unwrap();
+                                        st.calc_steps
+                                            .get(idx)
+                                            .map(result_card_text)
+                                            .unwrap_or_default()
+                                    };
+                                    cx.write_to_clipboard(
+                                        gpui_kit::ClipboardItem::new_string(text),
+                                    );
+                                }))
+                                .child("⧉"),
+                        )
+                        .when(!step.result.coefficients.is_empty(), |el| {
+                            // A fitted card can be replayed forward in one click: switch to
+                            // 「套用已知系数」 and prefill k2/k1/d instead of retyping numbers.
+                            el.child(
+                                div()
+                                    .id(apply_id)
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(p.surface_subtle)
+                                    .text_color(p.on_surface_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.primary_soft).text_color(p.on_primary_soft))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let coeffs = {
+                                            let st = this.state.lock().unwrap();
+                                            st.calc_steps
+                                                .get(idx)
+                                                .map(|s| s.result.coefficients.clone())
+                                                .unwrap_or_default()
+                                        };
+                                        if coeffs.len() < 2 {
+                                            return;
+                                        }
+                                        let d = coeffs[0];
+                                        let k1 = coeffs[1];
+                                        let k2 = coeffs.get(2).copied().unwrap_or(0.0);
+                                        let degree = if coeffs.len() >= 3 {
+                                            PolyDegree::Quadratic
+                                        } else {
+                                            PolyDegree::Linear
+                                        };
+                                        this.tc_k2_input.update(cx, |s, cx| {
+                                            s.set_value(format!("{k2:.6}"), window, cx)
+                                        });
+                                        this.tc_k1_input.update(cx, |s, cx| {
+                                            s.set_value(format!("{k1:.6}"), window, cx)
+                                        });
+                                        this.tc_d_input.update(cx, |s, cx| {
+                                            s.set_value(format!("{d:.6}"), window, cx)
+                                        });
+                                        let mut st = this.state.lock().unwrap();
+                                        st.calc_tab = CalcTab::TempComp;
+                                        st.temp_comp_mode = TempCompMode::ApplyKnown;
+                                        st.temp_comp_degree = degree;
+                                        cx.notify();
+                                    }))
+                                    .child("套用系数"),
+                            )
+                        })
+                        .child(
                             div()
                                 .id(del_id)
                                 .cursor_pointer()
@@ -2658,9 +2893,7 @@ fn render_calc_step_card(
                                 .hover(|s| s.text_color(p.rose))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut st = this.state.lock().unwrap();
-                                    if idx < st.calc_steps.len() {
-                                        st.calc_steps.remove(idx);
-                                    }
+                                    st.drop_result_card(idx);
                                     cx.notify();
                                 }))
                                 .child("×"),
@@ -2806,4 +3039,61 @@ fn render_calc_step_card(
             )
         })
         .into_any_element()
+}
+
+/// Plain-text rendition of one result card: every number an operator would retype into a
+/// report, including the coefficient trio, R² and the per-segment comparison table.
+pub fn result_card_text(step: &CalcStepRecord) -> String {
+    let res = &step.result;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "#{} {} — {}\n",
+        step.step_no,
+        step.tab.label(),
+        res.title
+    ));
+    if let Some(badge) = &res.badge {
+        out.push_str(&format!("{badge}\n"));
+    }
+    for m in &res.metrics {
+        out.push_str(&format!("{}: {}\n", m.label, m.value));
+    }
+    if !res.segment_rows.is_empty() {
+        out.push_str("\n分段对比\n");
+        out.push_str("分段\t时长(s)\t测试累计\t参考累计\t绝对误差\t相对误差(%)\n");
+        for row in &res.segment_rows {
+            out.push_str(&format!(
+                "{}\t{:.1}\t{:.4}\t{:.4}\t{:.4}\t{}\n",
+                row.segment_name,
+                row.duration_s,
+                row.test_total,
+                row.ref_total,
+                row.abs_err,
+                row.rel_err_pct
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "—".into()),
+            ));
+        }
+    }
+    if !res.matrix_values.is_empty() {
+        out.push_str("\n矩阵\n");
+        out.push_str(&res.matrix_labels.join("\t"));
+        out.push('\n');
+        for (i, row) in res.matrix_values.iter().enumerate() {
+            let label = res
+                .matrix_labels
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("#{i}"));
+            out.push_str(&label);
+            for v in row {
+                out.push_str(&format!("\t{v:.4}"));
+            }
+            out.push('\n');
+        }
+    }
+    for w in &res.warnings {
+        out.push_str(&format!("注意: {w}\n"));
+    }
+    out
 }

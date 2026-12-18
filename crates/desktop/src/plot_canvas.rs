@@ -59,8 +59,38 @@ pub struct CurveGeometry {
     pub segments: Arc<Vec<M4Segment>>,
     pub paths: Vec<Path>,
     pub halo: Option<Path>,
+    /// One entry per spliced segment: the readout resolves against the chunk that owns the
+    /// hovered display time, so a seam never reports the wrong recording's clock.
+    pub chunks: Vec<CurveChunk>,
+}
+
+/// Raw samples of ONE segment, on the display clock.
+pub struct CurveChunk {
     pub ts: Arc<[i64]>,
     pub vs: Arc<[f64]>,
+    pub display_offset_ms: i64,
+    pub display_span: (i64, i64),
+    /// Sampling interval of THIS recording: gap detection stays per segment.
+    pub median_dt_ms: i64,
+    pub label: String,
+}
+
+impl CurveGeometry {
+    /// Segment owning `t_ms`; the nearest one when the time falls outside the strip.
+    fn chunk_at(&self, t_ms: i64) -> Option<&CurveChunk> {
+        self.chunks
+            .iter()
+            .min_by_key(|c| {
+                if t_ms < c.display_span.0 {
+                    c.display_span.0.saturating_sub(t_ms)
+                } else if t_ms > c.display_span.1 {
+                    t_ms.saturating_sub(c.display_span.1)
+                } else {
+                    0
+                }
+            })
+            .or_else(|| self.chunks.first())
+    }
 }
 
 /// Immutable, cacheable description of one painted frame of the scientific plot.
@@ -69,6 +99,8 @@ pub struct PlotGeometry {
     pub palette: Palette,
     pub viewport: ViewportState,
     pub curves: Vec<CurveGeometry>,
+    /// Segment seams: normalized X + the recording's short date label.
+    pub seams: Vec<(f64, String)>,
 }
 
 /// Cache key for [`PlotGeometry`].
@@ -297,32 +329,53 @@ fn build_geometry(
             Vec::new()
         };
 
+        let seams = st.segment_seams(&viewport);
         let m4_t0 = Instant::now();
-        let mut series: Vec<(SeriesMetaLite, Arc<[i64]>, Arc<[f64]>, Arc<Vec<M4Segment>>)> =
+        let mut series: Vec<(SeriesMetaLite, Vec<CurveChunk>, Arc<Vec<M4Segment>>)> =
             Vec::with_capacity(jobs.len());
         for job in jobs {
-            let Ok(ts) = st.cache.get_timestamps(&job.parquet_path) else {
+            let mut chunks = Vec::with_capacity(job.chunks.len());
+            for spec in &job.chunks {
+                let (Ok(ts), Ok(vs)) = (
+                    st.cache.get_timestamps(&spec.parquet_path),
+                    st.cache.get_column(&spec.parquet_path, &spec.col_id),
+                ) else {
+                    continue;
+                };
+                chunks.push(CurveChunk {
+                    ts,
+                    vs,
+                    display_offset_ms: spec.display_offset_ms,
+                    display_span: spec.display_span(),
+                    median_dt_ms: spec.median_dt_ms,
+                    label: spec.label.clone(),
+                });
+            }
+            if chunks.is_empty() {
                 continue;
-            };
-            let Ok(vs) = st.cache.get_column(&job.parquet_path, &job.col_id) else {
-                continue;
-            };
+            }
             let segments = match cached_m4.iter().find(|(k, _)| k == &job.key) {
                 Some((_, segs)) => segs.clone(),
                 None => {
-                    let gap_ms = ((job.median_dt_ms.max(1) as f64) * gap_mult).round() as i64;
-                    Arc::new(m4_downsample(
-                        &ts,
-                        &vs,
-                        job.offset_ms,
-                        viewport.x_start_ms,
-                        viewport.x_end_ms,
-                        key.pixel_w as usize,
-                        gap_ms,
-                    ))
+                    // Sampling runs per segment, so each recording keeps its own density
+                    // resolution and the seam is always a break — never a bridge.
+                    let mut all: Vec<M4Segment> = Vec::new();
+                    for chunk in &chunks {
+                        let gap_ms = ((chunk.median_dt_ms.max(1) as f64) * gap_mult).round() as i64;
+                        all.extend(m4_downsample(
+                            &chunk.ts,
+                            &chunk.vs,
+                            chunk.display_offset_ms,
+                            viewport.x_start_ms,
+                            viewport.x_end_ms,
+                            key.pixel_w as usize,
+                            gap_ms,
+                        ));
+                    }
+                    Arc::new(all)
                 }
             };
-            series.push((job, ts, vs, segments));
+            series.push((job, chunks, segments));
         }
         let m4_ms = m4_t0.elapsed().as_secs_f64() * 1000.0;
         drop(st);
@@ -332,7 +385,7 @@ fn build_geometry(
                 m4_key,
                 series
                     .iter()
-                    .map(|(j, _, _, segs)| (j.key.clone(), segs.clone()))
+                    .map(|(j, _, segs)| (j.key.clone(), segs.clone()))
                     .collect(),
             ));
         }
@@ -340,7 +393,7 @@ fn build_geometry(
         // ---- level 2: tessellated Paths (rebuilt whenever the projection changes) ------------
         let path_t0 = Instant::now();
         let mut curves = Vec::with_capacity(series.len());
-        for (meta, ts, vs, segments) in series {
+        for (meta, chunks, segments) in series {
             let y_axis = meta.y_axis;
             let color = hex_to_hsla(&meta.color_hex);
             let paint_color = if meta.stale {
@@ -418,8 +471,7 @@ fn build_geometry(
                 segments,
                 paths,
                 halo,
-                ts,
-                vs,
+                chunks,
             });
         }
         let path_ms = path_t0.elapsed().as_secs_f64() * 1000.0;
@@ -432,6 +484,7 @@ fn build_geometry(
             palette,
             viewport,
             curves,
+            seams,
         });
         {
             let mut cache = cache_cell.borrow_mut();
@@ -457,7 +510,8 @@ impl PlotCanvasView {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, c)| {
-                        crosshair_lookup(&c.ts, &c.vs, c.meta.offset_ms, t)
+                        let chunk = c.chunk_at(t)?;
+                        crosshair_lookup(&chunk.ts, &chunk.vs, chunk.display_offset_ms, t)
                             .map(|hit| (i, hit.value))
                     })
                     .collect()
@@ -519,7 +573,16 @@ impl PlotCanvasView {
             return None;
         }
         let c0 = &geom.curves[first.0];
-        let row_idx = crosshair_index(&c0.ts, c0.meta.offset_ms, &geom.viewport, hx);
+        let chunk0 = c0.chunk_at(t_ms);
+        // Readouts report the RECORDING's own clock, not the folded strip clock.
+        let (row_idx, real_t_ms, seg_tag) = match chunk0 {
+            Some(chunk) => (
+                crosshair_index(&chunk.ts, chunk.display_offset_ms, &geom.viewport, hx),
+                t_ms.saturating_sub(chunk.display_offset_ms),
+                chunk.label.clone(),
+            ),
+            None => (0, t_ms, String::new()),
+        };
         let p = geom.palette;
         let place_right = hx < 0.72;
         Some(
@@ -546,10 +609,14 @@ impl PlotCanvasView {
                         .items_center()
                         .justify_between()
                         .text_color(p.on_surface)
-                        .child(format!("t = {}", format_epoch_ms_hms_tenth(t_ms)))
+                        .child(format!("t = {}", format_epoch_ms_hms_tenth(real_t_ms)))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .text_color(p.on_surface_muted)
+                                .when(!seg_tag.is_empty(), |el| el.child(seg_tag))
                                 .child(format!("#{row_idx}")),
                         ),
                 )
@@ -830,6 +897,26 @@ impl Render for PlotCanvasView {
             self.readout_card(&geom, &overlay)
         };
 
+        let bounds = self.bounds.get();
+        let plot_w: f32 = bounds.size.width.into();
+        let seam_labels: Vec<_> = geom
+            .seams
+            .iter()
+            .filter(|(nx, _)| *nx > 0.0 && *nx < 1.0)
+            .map(|(nx, label)| {
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px((*nx as f32) * plot_w - 17.0))
+                    .w(px(34.0))
+                    .flex()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(with_alpha(geom.palette.on_surface_subtle, 0.95))
+                    .child(label.clone())
+            })
+            .collect();
+
         let bounds_cell = self.bounds.clone();
         let timings_for_paint = self.timings.clone();
         let state_for_paint = self.state.clone();
@@ -868,6 +955,7 @@ impl Render for PlotCanvasView {
                 .size_full(),
             )
             .children(readout)
+            .children(seam_labels)
     }
 }
 
@@ -987,6 +1075,20 @@ pub fn paint_scientific_plot(
             if let Ok(path) = pb.build() {
                 window.paint_path(path, with_alpha(p.primary, 0.55));
             }
+        }
+    }
+
+    // 5b. Segment seams of a spliced source: a tight dashed rule marks the handover, and the
+    // curves break there naturally because each segment is sampled on its own.
+    if !geom.seams.is_empty() {
+        let mut pb = PathBuilder::stroke(px(1.0)).dash_array(&[px(2.0), px(4.0)]);
+        for (nx, _) in &geom.seams {
+            let x = origin.x + px((nx.clamp(0.0, 1.0) as f32) * w);
+            pb.move_to(point(x, origin.y));
+            pb.line_to(point(x, origin.y + px(h)));
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, with_alpha(p.on_surface_muted, 0.4));
         }
     }
 
