@@ -1,6 +1,6 @@
 use crate::icons::{IconTone, UiIcon, app_logo, ui_icon};
 use crate::plot_canvas::{CanvasEvent, PlotCanvasView, PlotTimings, paint_ruler_ticks};
-use crate::state::{DrawerMode, OpenDropdown, SegmentChip, WorkbenchState};
+use crate::state::{DrawerMode, ImportIntent, OpenDropdown, SegmentChip, WorkbenchState};
 use crate::tokens::{Palette, hex_to_hsla, with_alpha};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::Sizable as _;
@@ -922,6 +922,9 @@ impl MyPlotWorkbench {
         let x2_id = st.session.x2_active_source.clone();
         let selected_key = st.selected_curve.as_ref().map(|sc| sc.key.clone());
         let pending_close = st.pending_close_source.clone();
+        let segment_bar_open = st.segment_bar_expanded;
+        // A single-source project has no X1/X2 distinction to advertise.
+        let multi_source = st.session.sources.len() > 1;
 
         let mut source_sections = Vec::new();
         for (src_idx, (entry, loaded)) in
@@ -1344,41 +1347,95 @@ impl MyPlotWorkbench {
                                     .items_center()
                                     .gap(px(4.0))
                                     .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .bg(if is_x1 {
-                                                p.primary_soft
-                                            } else {
-                                                p.amber_soft
-                                            })
-                                            .border_1()
-                                            .border_color(if is_x1 {
-                                                with_alpha(p.primary, 0.3)
-                                            } else {
-                                                with_alpha(p.amber, 0.3)
-                                            })
-                                            .text_color(if is_x1 {
-                                                p.on_primary_soft
-                                            } else {
-                                                p.on_amber_soft
-                                            })
-                                            .child(badge_text),
-                                    )
-                                    // Splice another recording onto THIS source (icon only).
+                                    // With ONE source there is no alignment to report, and the
+                                    // 264 px sidebar needs every pixel for the file name, so the
+                                    // X1/X2 badge only appears once a second source exists.
+                                    .when(multi_source, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(if is_x1 {
+                                                    p.primary_soft
+                                                } else {
+                                                    p.amber_soft
+                                                })
+                                                .border_1()
+                                                .border_color(if is_x1 {
+                                                    with_alpha(p.primary, 0.3)
+                                                } else {
+                                                    with_alpha(p.amber, 0.3)
+                                                })
+                                                .text_color(if is_x1 {
+                                                    p.on_primary_soft
+                                                } else {
+                                                    p.on_amber_soft
+                                                })
+                                                .child(badge_text),
+                                        )
+                                    })
+                                    // Segment count of a spliced source: one click expands / collapses
+                                    // the dock's segment bar, so the recordings are discoverable from
+                                    // the sidebar too.
+                                    .when(entry.is_multi_segment(), |el| {
+                                        let badge_id =
+                                            SharedString::from(format!("src-seg-badge-{src_idx}"));
+                                        let seg_count = entry.segment_count();
+                                        el.child(
+                                            div()
+                                                .id(badge_id)
+                                                .h(px(16.0))
+                                                .px(px(4.0))
+                                                .rounded(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .bg(if segment_bar_open {
+                                                    p.emerald_soft
+                                                } else {
+                                                    p.surface_elevated
+                                                })
+                                                .border_1()
+                                                .border_color(if segment_bar_open {
+                                                    p.emerald
+                                                } else {
+                                                    p.border
+                                                })
+                                                .text_color(if segment_bar_open {
+                                                    p.on_emerald_soft
+                                                } else {
+                                                    p.on_surface_muted
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|h| h.border_color(p.emerald))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Ok(mut st) = this.state.lock() {
+                                                        st.segment_bar_expanded =
+                                                            !segment_bar_open;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(format!("{seg_count}段"))
+                                                .child(if segment_bar_open { "▾" } else { "▸" }),
+                                        )
+                                    })
+                                    // Splice another recording onto THIS source (named, because an
+                                    // icon-only `+` was impossible to find).
                                     .child({
                                         let add_id =
                                             SharedString::from(format!("src-add-seg-{src_idx}"));
                                         div()
                                             .id(add_id)
-                                            .w(px(18.0))
                                             .h(px(16.0))
+                                            .px(px(4.0))
                                             .rounded(px(3.0))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
+                                            .gap(px(2.0))
                                             .bg(p.surface_elevated)
                                             .border_1()
                                             .border_color(p.border)
@@ -1390,12 +1447,8 @@ impl MyPlotWorkbench {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.attach_segment_dialog(src_idx, cx);
                                             }))
-                                            .child(ui_icon(
-                                                UiIcon::Plus,
-                                                IconTone::Muted,
-                                                p.mode,
-                                                10.0,
-                                            ))
+                                            .child(ui_icon(UiIcon::Plus, IconTone::Muted, p.mode, 9.0))
+                                            .child("拼接")
                                     })
                                     // Two-step safe close confirmation (prevents accidental clicks!)
                                     .child(if is_pending_close {
@@ -2688,27 +2741,36 @@ impl MyPlotWorkbench {
             .collect();
 
         // A spliced source exposes its segments as one compact micro-adjust bar (first
-        // source that actually has 2+ recordings).
+        // source that actually has 2+ recordings). The sidebar's `N段` badge collapses it.
         let segment_bar: Option<(usize, String, Vec<SegmentChip>, usize, bool)> = {
             let st = self.state.lock().unwrap();
-            st.session
-                .sources
-                .iter()
-                .position(|s| s.is_multi_segment())
-                .map(|idx| {
-                    let chips = st.segment_chips(idx);
-                    let active = st.active_segment_idx.min(chips.len().saturating_sub(1));
-                    (
-                        idx,
-                        st.session.sources[idx].display_name.clone(),
-                        chips,
-                        active,
-                        st.segment_locked,
-                    )
-                })
+            if !st.segment_bar_expanded {
+                None
+            } else {
+                st.session
+                    .sources
+                    .iter()
+                    .position(|s| s.is_multi_segment())
+                    .map(|idx| {
+                        let chips = st.segment_chips(idx);
+                        let active = st.active_segment_idx.min(chips.len().saturating_sub(1));
+                        (
+                            idx,
+                            st.session.sources[idx].display_name.clone(),
+                            chips,
+                            active,
+                            st.segment_locked,
+                        )
+                    })
+            }
         };
 
         let x2_bounds_ref = self.last_x2_bounds.clone();
+
+        // 「首尾拼接」 folds the X2 source into the X1 source as extra segments, so the click
+        // needs both indices (resolved inside the listener, where the session is current).
+        let x1_for_stitch = x1_id.clone();
+        let x2_for_stitch = x2_id.clone();
 
         // Source capsules of every NON-baseline source (one click switches the active X2 track).
         let pills: Vec<_> = sources
@@ -3316,15 +3378,50 @@ impl MyPlotWorkbench {
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(compact_icon_btn(
+                                        // Named on purpose: this merges the X2 source INTO the
+                                        // X1 source and removes it, so a bare ⇥ glyph is too easy
+                                        // to hit by mistake while comparing two different devices.
+                                        .child(step_icon_btn(
                                             "btn-stitch",
                                             UiIcon::StitchEnd,
+                                            "合并为分段",
                                             p,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state
-                                                    .lock()
-                                                    .unwrap()
-                                                    .stitch_sources_end_to_end();
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut st = this.state.lock().unwrap();
+                                                let target = x1_for_stitch.as_ref().and_then(|sid| {
+                                                    st.session
+                                                        .sources
+                                                        .iter()
+                                                        .position(|s| &s.source_id == sid)
+                                                });
+                                                let donor = x2_for_stitch.as_ref().and_then(|sid| {
+                                                    st.session
+                                                        .sources
+                                                        .iter()
+                                                        .position(|s| &s.source_id == sid)
+                                                });
+                                                // One logical source with one curve list, not two
+                                                // groups on one axis: the X2 recordings become
+                                                // segments of the X1 source.
+                                                match (target, donor) {
+                                                    (Some(t), Some(d)) => {
+                                                        match st.merge_source_into_segments(t, d) {
+                                                            Ok(_) => st.last_error = None,
+                                                            Err(e) => {
+                                                                st.last_error = Some(format!(
+                                                                    "拼接到同一数据源失败: {e}"
+                                                                ));
+                                                                st.status_message = None;
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        st.last_error = Some(
+                                                            "首尾拼接需要 X1 与 X2 各有一个数据源"
+                                                                .into(),
+                                                        );
+                                                    }
+                                                }
                                                 cx.notify();
                                             }),
                                         ))
@@ -3821,12 +3918,31 @@ impl MyPlotWorkbench {
     }
 
     fn render_import_preview_modal(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let modal = {
+        let (modal, sources) = {
             let st = self.state.lock().unwrap();
             let Some(modal) = st.import_modal.clone() else {
                 return div().into_any_element();
             };
-            modal
+            let sources: Vec<(usize, String)> = st
+                .session
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.display_name.clone()))
+                .collect();
+            (modal, sources)
+        };
+
+        // Where a "拼接为分段" import would land by default: the source the user was last
+        // working on, so the common two-file case is one click, not a hunt.
+        let default_target = {
+            let st = self.state.lock().unwrap();
+            (!sources.is_empty())
+                .then(|| st.clean_target_source_idx.min(sources.len().saturating_sub(1)))
+        };
+        let active_splice_target = match modal.intent {
+            ImportIntent::SpliceTo(idx) => Some(idx),
+            ImportIntent::Standalone => None,
         };
 
         let fname = modal
@@ -3917,6 +4033,46 @@ impl MyPlotWorkbench {
                     }))
             })
             .collect();
+
+        // Import mode: an independent source (different device) or the next segment of an
+        // existing one (same device across days). Only offered once a source exists.
+        let source_pills: Vec<_> = if active_splice_target.is_some() {
+            sources
+                .iter()
+                .take(8)
+                .map(|(idx, name)| {
+                    let idx = *idx;
+                    let active = active_splice_target == Some(idx);
+                    let prefix = (b'A' + (idx as u8 % 26)) as char;
+                    let short: String = name.chars().take(12).collect();
+                    let id = SharedString::from(format!("imp-splice-target-{idx}"));
+                    div()
+                        .id(id)
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(if active { p.primary_soft } else { p.surface_elevated })
+                        .border_1()
+                        .border_color(if active { p.primary } else { p.border })
+                        .text_color(if active {
+                            p.on_primary_soft
+                        } else {
+                            p.on_surface_muted
+                        })
+                        .cursor_pointer()
+                        .hover(|h| h.border_color(p.primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(m) = this.state.lock().unwrap().import_modal.as_mut() {
+                                m.intent = ImportIntent::SpliceTo(idx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(format!("{prefix} · {short}"))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         div()
             .absolute()
@@ -4062,6 +4218,89 @@ impl MyPlotWorkbench {
                             .flex_col()
                             .children(preview_rows),
                     )
+                    // Import mode switch. `作为独立数据源` = other device; `拼接为分段` =
+                    // another recording of an EXISTING source (same device, next day).
+                    .when(!sources.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().text_color(p.on_surface_muted).child("导入方式:"))
+                                .child(
+                                    div()
+                                        .id("imp-mode-standalone")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(if active_splice_target.is_none() {
+                                            p.primary_soft
+                                        } else {
+                                            p.surface_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if active_splice_target.is_none() {
+                                            p.primary
+                                        } else {
+                                            p.border
+                                        })
+                                        .text_color(if active_splice_target.is_none() {
+                                            p.on_primary_soft
+                                        } else {
+                                            p.on_surface_muted
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(m) =
+                                                this.state.lock().unwrap().import_modal.as_mut()
+                                            {
+                                                m.intent = ImportIntent::Standalone;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("作为独立数据源"),
+                                )
+                                .when(default_target.is_some(), |el| {
+                                    let fallback = default_target.unwrap_or(0);
+                                    el.child(
+                                        div()
+                                            .id("imp-mode-splice")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(if active_splice_target.is_some() {
+                                                p.primary_soft
+                                            } else {
+                                                p.surface_elevated
+                                            })
+                                            .border_1()
+                                            .border_color(if active_splice_target.is_some() {
+                                                p.primary
+                                            } else {
+                                                p.border
+                                            })
+                                            .text_color(if active_splice_target.is_some() {
+                                                p.on_primary_soft
+                                            } else {
+                                                p.on_surface_muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(m) =
+                                                    this.state.lock().unwrap().import_modal.as_mut()
+                                                {
+                                                    m.intent =
+                                                        ImportIntent::SpliceTo(fallback);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("拼接为分段 →"),
+                                    )
+                                })
+                                .children(source_pills),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -4072,8 +4311,21 @@ impl MyPlotWorkbench {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_color(p.on_surface_subtle)
-                                    .child("作为独立数据源导入"),
+                                    .child(match active_splice_target {
+                                        Some(idx) => format!(
+                                            "拼接为分段 → {} · 同名参数自动对齐，各自保留原始数据",
+                                            sources
+                                                .iter()
+                                                .find(|(i, _)| *i == idx)
+                                                .map(|(_, n)| n.as_str())
+                                                .unwrap_or("已选数据源")
+                                        ),
+                                        None => "作为独立数据源导入（异设备，各自独立曲线列表）"
+                                            .to_string(),
+                                    }),
                             )
                             .child(
                                 div()

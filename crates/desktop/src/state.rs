@@ -200,6 +200,29 @@ impl LoadedSource {
 
 }
 
+/// What the import dialog does with the picked file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportIntent {
+    /// A different device: its own source, its own offset, its own curve list.
+    #[default]
+    Standalone,
+    /// The next recording of the SAME device: another segment of the source at this index.
+    SpliceTo(usize),
+}
+
+/// Result of folding one source into another as extra segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// The surviving (target) source id.
+    pub source_id: SourceId,
+    /// Recordings that were actually folded in (i.e. that carried an aligned parameter).
+    pub moved_segments: usize,
+    /// Segment count of the surviving source afterwards.
+    pub total_segments: usize,
+    /// Parameters aligned by normalized name.
+    pub aligned_columns: usize,
+}
+
 /// State of the 50-row import preview dialog.
 #[derive(Debug, Clone)]
 pub struct ImportPreviewState {
@@ -207,6 +230,8 @@ pub struct ImportPreviewState {
     pub selected_sheet: Option<String>,
     pub header_row: usize,
     pub time_col: usize,
+    /// Independent source vs. next segment of an existing one (chosen in the dialog footer).
+    pub intent: ImportIntent,
 }
 
 impl ImportPreviewState {
@@ -216,6 +241,7 @@ impl ImportPreviewState {
             header_row: preview.detected_header_row,
             time_col: preview.detected_time_col,
             preview,
+            intent: ImportIntent::Standalone,
         }
     }
 }
@@ -416,6 +442,9 @@ pub struct WorkbenchState {
     // Spliced-source segment bar (which segment the micro-adjust buttons edit)
     pub active_segment_idx: usize,
     pub segment_locked: bool,
+    /// The dock's segment bar is shown while a source has 2+ recordings; the sidebar's `N段`
+    /// badge toggles this.
+    pub segment_bar_expanded: bool,
 
     // Virtualized DataTable paging
     pub table_source_idx: usize,
@@ -508,6 +537,7 @@ impl WorkbenchState {
             pre_drag_x2_offset: None,
             active_segment_idx: 0,
             segment_locked: false,
+            segment_bar_expanded: true,
             table_source_idx: 0,
             table_page_start: 0,
             cached_table_page: None,
@@ -805,14 +835,27 @@ impl WorkbenchState {
         if source_idx >= self.session.sources.len() || source_idx >= self.loaded.len() {
             return;
         }
+        let removed = self.remove_source_at(source_idx, true);
+        self.status_message = Some(format!("已关闭数据源「{}」", removed.display_name));
+    }
+
+    /// Remove one source and repair every pointer that referenced it (`x1_baseline_source`,
+    /// `x2_active_source`, derived layers, calc bindings, table / cleaning targets). Returns
+    /// the removed session entry.
+    ///
+    /// `purge_cache` frees the LRU columns of its Parquet files. A merge passes `false`: those
+    /// recordings are still on screen, they simply belong to another source now.
+    fn remove_source_at(&mut self, source_idx: usize, purge_cache: bool) -> SourceSessionEntry {
         let removed_entry = self.session.sources.remove(source_idx);
         let removed_loaded = self.loaded.remove(source_idx);
-        let sid = removed_entry.source_id;
+        let sid = removed_entry.source_id.clone();
 
         // Free LRU memory for the closed source immediately (every segment, raw + cleaned)
-        for seg in &removed_loaded.segments {
-            self.cache.invalidate_file(&seg.active_parquet);
-            self.cache.invalidate_file(&seg.meta.raw_parquet_path);
+        if purge_cache {
+            for seg in &removed_loaded.segments {
+                self.cache.invalidate_file(&seg.active_parquet);
+                self.cache.invalidate_file(&seg.meta.raw_parquet_path);
+            }
         }
 
         // Clear selected curve if it belonged to this source
@@ -901,16 +944,25 @@ impl WorkbenchState {
             .retain(|k| k.source_id() != Some(&sid));
         self.stability_keys.retain(|k| k.source_id() != Some(&sid));
 
-        self.status_message = Some(format!("已关闭数据源「{}」", removed_entry.display_name));
         self.sync_calc_defaults();
         self.reset_viewport();
+        removed_entry
     }
 
     /// Open 50-row pre-inspection modal for any dropped or picked file.
     pub fn open_import_preview(&mut self, path: &Path, sheet_name: Option<&str>) {
         match self.registry.preview(path, sheet_name) {
             Ok(preview) => {
-                self.import_modal = Some(ImportPreviewState::new(preview));
+                // Switching a sheet re-detects the header / time column, but it must NOT lose
+                // the import mode the user already picked (independent vs. next segment).
+                let previous_intent = self
+                    .import_modal
+                    .as_ref()
+                    .map(|m| m.intent)
+                    .unwrap_or_default();
+                let mut modal = ImportPreviewState::new(preview);
+                modal.intent = previous_intent;
+                self.import_modal = Some(modal);
             }
             Err(e) => {
                 self.last_error = Some(format!("预检文件失败: {e}"));
@@ -918,7 +970,8 @@ impl WorkbenchState {
         }
     }
 
-    /// Confirm the import preview modal: stream it in as its own independent source.
+    /// Confirm the import preview modal using the dialog's own `IngestOptions`:
+    /// either a brand-new independent source, or the next segment of a chosen source.
     pub fn confirm_import_modal(&mut self) -> Result<()> {
         let Some(modal) = self.import_modal.take() else {
             return Ok(());
@@ -931,7 +984,12 @@ impl WorkbenchState {
             delimiter: modal.preview.detected_delimiter,
             ..Default::default()
         };
-        self.ingest_with_options(opts)
+        match modal.intent {
+            ImportIntent::Standalone => self.ingest_with_options(opts),
+            // Splice exactly what the dialog shows: sheet, header row, time column and
+            // delimiter are taken from the modal, never re-detected.
+            ImportIntent::SpliceTo(idx) => self.attach_segment_to_source(idx, opts).map(|_| ()),
+        }
     }
 
     /// Fast one-shot import using auto-detected header & time column.
@@ -1780,145 +1838,6 @@ impl WorkbenchState {
                 ));
             }
         }
-    }
-
-    /// 「首尾拼接」: lay every source end-to-end on ONE X axis.
-    ///
-    /// Cross-day or mis-clocked recordings are pulled into a single continuous strip: the
-    /// chronologically earliest source becomes the X1 baseline at offset 0 and each following
-    /// source starts right after its predecessor's end, separated by ~2% of the current
-    /// viewport width so the M4 gap between segments stays visible. Columns that share a
-    /// normalized name across sources then adopt the baseline source's colour and a solid
-    /// stroke, so the strip does not switch colour at the joints. Returns how many sources
-    /// were moved (0 = nothing to stitch).
-    pub fn stitch_sources_end_to_end(&mut self) -> usize {
-        // Span of each source on its own display strip (internal segment shifts included,
-        // source offset excluded so the ordering follows the real clocks).
-        let mut spans: Vec<(SourceId, i64, i64)> = self
-            .session
-            .sources
-            .iter()
-            .filter_map(|entry| {
-                let (lo, hi) = entry.plot_span()?;
-                (hi > lo).then(|| {
-                    (
-                        entry.source_id.clone(),
-                        lo.saturating_sub(entry.offset_ms),
-                        hi.saturating_sub(entry.offset_ms),
-                    )
-                })
-            })
-            .collect();
-        if spans.len() < 2 {
-            self.status_message = Some("首尾拼接需要至少 2 个已加载的数据源".into());
-            return 0;
-        }
-        spans.sort_by_key(|(_, t_min, _)| *t_min);
-
-        let anchor_id = spans[0].0.clone();
-        let anchor_end = spans[0].2;
-        let gap_ms = ((self.viewport.x_span_ms().max(1) as f64) * 0.02)
-            .round()
-            .max(1.0) as i64;
-
-        // The earliest recording anchors the axis: its own clock becomes offset 0 so the X1
-        // tick labels keep matching real timestamps.
-        if self.session.x1_baseline_source.as_ref() != Some(&anchor_id) {
-            self.set_x1_baseline_source(anchor_id.clone());
-        }
-        if self
-            .session
-            .x2_active_source
-            .as_ref()
-            .map(|sid| sid == &anchor_id || !spans.iter().any(|(s, _, _)| s == sid))
-            .unwrap_or(true)
-        {
-            self.set_x2_active_source(spans[1].0.clone());
-        }
-
-        let mut cursor_end = anchor_end;
-        let mut moved = 0usize;
-        for (sid, t_min, t_max) in spans.iter().skip(1) {
-            if let Some(entry) = self.session.sources.iter_mut().find(|s| &s.source_id == sid) {
-                entry.offset_ms = (cursor_end + gap_ms).saturating_sub(*t_min);
-                cursor_end = t_max.saturating_add(entry.offset_ms);
-                moved += 1;
-            }
-        }
-        if let Some(entry) = self
-            .session
-            .sources
-            .iter_mut()
-            .find(|s| s.source_id == anchor_id)
-        {
-            entry.offset_ms = 0;
-        }
-
-        self.refresh_stale_derived_flags();
-        // Span the whole stitched strip so it reads as one continuous run.
-        self.reset_viewport();
-        let recoloured = self.sync_matching_column_styles();
-        self.status_message = Some(if recoloured > 0 {
-            format!("已首尾拼接 {moved} 个源 · {recoloured} 个同名参数已同色")
-        } else {
-            format!("已首尾拼接 {moved} 个源")
-        });
-        moved
-    }
-
-    /// Give columns that share a normalized name across sources the baseline source's colour
-    /// and a SOLID stroke (`Density` / `Density (kg/m3)`), so series that continue across
-    /// sources keep one visual identity. Returns how many column configs were retuned.
-    pub fn sync_matching_column_styles(&mut self) -> usize {
-        let Some(x1_id) = self.session.x1_baseline_source.clone() else {
-            return 0;
-        };
-
-        // normalized_key -> (colour, dashed) taken from the baseline source's own columns.
-        let mut baseline_styles: BTreeMap<String, (String, bool)> = BTreeMap::new();
-        if let Some((base_entry, base_loaded)) = self
-            .session
-            .sources
-            .iter()
-            .zip(self.loaded.iter())
-            .find(|(e, _)| e.source_id == x1_id)
-        {
-            for col in &base_loaded.meta.columns {
-                if col.normalized_key.is_empty() {
-                    continue;
-                }
-                if let Some(cfg) = base_entry.visible_columns.get(&col.col_id) {
-                    baseline_styles
-                        .insert(col.normalized_key.clone(), (cfg.color_hex.clone(), false));
-                }
-            }
-        }
-        if baseline_styles.is_empty() {
-            return 0;
-        }
-
-        let mut retuned = 0usize;
-        for (entry, loaded) in self.session.sources.iter_mut().zip(self.loaded.iter()) {
-            if entry.source_id == x1_id {
-                continue;
-            }
-            for col in &loaded.meta.columns {
-                if col.normalized_key.is_empty() {
-                    continue;
-                }
-                let Some((color, dashed)) = baseline_styles.get(&col.normalized_key) else {
-                    continue;
-                };
-                if let Some(cfg) = entry.visible_columns.get_mut(&col.col_id) {
-                    if &cfg.color_hex != color || cfg.dashed != *dashed {
-                        cfg.color_hex = color.clone();
-                        cfg.dashed = *dashed;
-                        retuned += 1;
-                    }
-                }
-            }
-        }
-        retuned
     }
 
     pub fn restore_pre_drag_x2_offset(&mut self) {
@@ -3008,6 +2927,152 @@ impl WorkbenchState {
         self.refresh_stale_derived_flags();
     }
 
+    /// Fold an independent source into another one as extra SEGMENTS.
+    ///
+    /// Use when two files are really the same device across days / a continued haul: every
+    /// recording of the donor becomes a segment of the target, aligned by normalized parameter
+    /// name. Nothing is concatenated on disk — each recording keeps its own read-only raw
+    /// Parquet and only gains the target's canonical column ids through `column_map` — so the
+    /// two files stay separate while the UI sees ONE source, one curve list and one checkbox per
+    /// parameter. The donor source is then removed. Returns how many recordings were moved
+    /// together with the surviving segment / aligned-column counts.
+    ///
+    /// The target's cleaning pipeline is what runs afterwards, on every segment; a donor with
+    /// its own enabled steps does not keep them (its recordings revert to raw + target rules).
+    pub fn merge_source_into_segments(
+        &mut self,
+        target_idx: usize,
+        donor_idx: usize,
+    ) -> Result<MergeOutcome> {
+        if target_idx >= self.session.sources.len() || target_idx >= self.loaded.len() {
+            return Err(anyhow::anyhow!("目标数据源不存在"));
+        }
+        if donor_idx >= self.session.sources.len() || donor_idx >= self.loaded.len() {
+            return Err(anyhow::anyhow!("待合并的数据源不存在"));
+        }
+        if target_idx == donor_idx {
+            return Err(anyhow::anyhow!("不能把数据源合并到它自己"));
+        }
+
+        let target_id = self.session.sources[target_idx].source_id.clone();
+        let target_name = self.session.sources[target_idx].display_name.clone();
+        let donor_name = self.session.sources[donor_idx].display_name.clone();
+        let donor_had_cleaning = self.session.sources[donor_idx]
+            .cleaning
+            .steps
+            .iter()
+            .any(|s| s.enabled);
+
+        // Align by normalized parameter name: donor canonical id -> target canonical id.
+        let target_cols: BTreeMap<String, String> = self.loaded[target_idx]
+            .meta
+            .columns
+            .iter()
+            .filter(|c| !c.normalized_key.is_empty())
+            .map(|c| (c.normalized_key.clone(), c.col_id.clone()))
+            .collect();
+        let mut canonical_map: BTreeMap<String, String> = BTreeMap::new();
+        for dcol in &self.loaded[donor_idx].meta.columns {
+            if dcol.normalized_key.is_empty() {
+                continue;
+            }
+            if let Some(tcol) = target_cols.get(&dcol.normalized_key) {
+                canonical_map.insert(dcol.col_id.clone(), tcol.clone());
+            }
+        }
+        if canonical_map.is_empty() {
+            return Err(anyhow::anyhow!(
+                "「{donor_name}」与「{target_name}」没有可对齐的同名参数列，无法合并成分段"
+            ));
+        }
+
+        // Build the segments to move BEFORE touching the donor, so a failure leaves both
+        // sources exactly as they were (no half-merged state to undo).
+        let aligned = canonical_map.len();
+        let mut pending: Vec<(SourceSegment, LoadedSegment)> = Vec::new();
+        let donor_sessions = self.session.sources[donor_idx].segments.clone();
+        let donor_runtime = self.loaded[donor_idx].segments.clone();
+        for (sess_seg, mut loaded_seg) in donor_sessions.into_iter().zip(donor_runtime) {
+            let mut new_map: BTreeMap<String, String> = BTreeMap::new();
+            for (donor_col, target_col) in &canonical_map {
+                // The file column this recording actually stores for that parameter.
+                let file_col = loaded_seg.column_for(donor_col).to_string();
+                let provided = loaded_seg.column_map.contains_key(donor_col)
+                    || loaded_seg.meta.columns.iter().any(|c| &c.col_id == donor_col)
+                    || loaded_seg.meta.columns.iter().any(|c| c.col_id == file_col);
+                if provided {
+                    new_map.insert(target_col.clone(), file_col);
+                }
+            }
+            if new_map.is_empty() {
+                continue; // this recording carries none of the aligned parameters
+            }
+            let mut sess_seg = sess_seg;
+            sess_seg.column_map = new_map.clone();
+            loaded_seg.column_map = new_map;
+            pending.push((sess_seg, loaded_seg));
+        }
+        if pending.is_empty() {
+            return Err(anyhow::anyhow!(
+                "「{donor_name}」的分段都不含可对齐的参数列，无法合并"
+            ));
+        }
+        let moved = pending.len();
+        for (sess_seg, loaded_seg) in pending {
+            self.session.sources[target_idx].segments.push(sess_seg);
+            self.loaded[target_idx].segments.push(loaded_seg);
+        }
+
+        // The donor source is gone. Its Parquet stays cached (`purge_cache = false`): those
+        // files are exactly what the target now reads from.
+        self.remove_source_at(donor_idx, false);
+
+        // Indices may have shifted with the removal, so work by id from here on.
+        let Some(target_idx) = self
+            .session
+            .sources
+            .iter()
+            .position(|s| s.source_id == target_id)
+        else {
+            return Err(anyhow::anyhow!("合并后目标数据源丢失"));
+        };
+        let gap_ms = self.segment_gap_ms();
+        self.recompact_source_segments(target_idx, gap_ms);
+        self.reapply_cleaning(target_idx)?;
+        // One logical source means one axis: no X2 row, no residual offset.
+        if self.session.sources.len() == 1 {
+            self.session.sources[0].offset_ms = 0;
+            self.session.sources[0].axis_role = XAxisRole::X1Baseline;
+            self.session.x1_baseline_source = Some(target_id.clone());
+            self.session.x2_active_source = None;
+            self.session.x2_locked = false;
+            self.pre_drag_x2_offset = None;
+        } else if self.session.x1_baseline_source.is_none() {
+            self.session.x1_baseline_source = Some(target_id.clone());
+        }
+        self.clean_target_source_idx = target_idx;
+        self.clean_target_cols.clear();
+        self.active_segment_idx = 0;
+        self.cached_table_page = None;
+        self.reset_viewport();
+        self.auto_scale_y();
+        let count = self.session.sources[target_idx].segments.len();
+        self.status_message = Some(format!(
+            "已把「{donor_name}」并入「{target_name}」· 共 {count} 段 · {aligned} 个参数对齐{}",
+            if donor_had_cleaning {
+                "（原数据源的清洗规则未保留，改由目标数据源的规则统一执行）"
+            } else {
+                ""
+            }
+        ));
+        Ok(MergeOutcome {
+            source_id: target_id,
+            moved_segments: moved,
+            total_segments: count,
+            aligned_columns: aligned,
+        })
+    }
+
     /// Nudge one segment's display shift (the dock's ±1s / ±0.1s buttons).
     pub fn nudge_segment_offset(&mut self, source_idx: usize, seg_idx: usize, delta_ms: i64) -> i64 {
         let current = self
@@ -3905,137 +3970,154 @@ mod interaction_tests {
         assert_ne!(after_vp, st.scene_revision(), "colour must change the revision");
     }
 
-    /// Requirement 1: 「首尾拼接」 must chain chronologically and leave a small visible gap,
-    /// so `Density`-style cross-day strips read as one continuous run on one X axis.
+    /// Requirement: two independently imported files of the SAME device must be foldable into
+    /// ONE logical source with two segments — one curve list, one checkbox per parameter —
+    /// while each recording keeps its own read-only raw Parquet on disk.
     #[test]
-    fn stitch_lays_sources_end_to_end_with_a_visible_gap() {
-        let roots = TempRoots::new("stitch");
+    fn merge_folds_two_sources_into_one_segmented_source() {
+        let roots = TempRoots::new("merge");
         let mut st = fresh_state(&roots);
 
-        // Three recordings that share a device but not a clock window.
-        let a = write_segment(&roots, "a.csv", T0_MS, 100, false, |i| i as f64);
+        let a = write_segment(&roots, "a.csv", T0_MS, 120, false, |i| i as f64);
         st.ingest_with_options(ingest_opts(&a)).expect("import a");
-        let b = write_segment(&roots, "b.csv", T0_MS + 500_000, 100, false, |i| i as f64);
+        let b = write_segment(&roots, "b.csv", T0_MS + 300_000, 120, false, |i| i as f64 * 2.0);
         st.ingest_with_options(ingest_opts(&b)).expect("import b");
-        let c = write_segment(&roots, "c.csv", T0_MS + 900_000, 100, false, |i| i as f64);
-        st.ingest_with_options(ingest_opts(&c)).expect("import c");
 
-        let span_before = st.viewport.x_span_ms().max(1);
-        let expected_gap = ((span_before as f64) * 0.02).round().max(1.0) as i64;
+        assert_eq!(st.session.sources.len(), 2, "two files start out as two sources");
+        let raw_a = st.loaded[0].segments[0].meta.raw_parquet_path.clone();
+        let raw_b = st.loaded[1].segments[0].meta.raw_parquet_path.clone();
+        assert_ne!(raw_a, raw_b, "each import writes its own raw Parquet");
 
-        let moved = st.stitch_sources_end_to_end();
-        assert_eq!(moved, 2, "two non-anchor sources must be repositioned");
-
-        // The earliest recording anchors the axis at offset 0 == its own raw clock.
-        let sid_a = st.session.sources[0].source_id.clone();
-        assert_eq!(st.session.x1_baseline_source.as_ref(), Some(&sid_a));
-        assert_eq!(st.session.sources[0].offset_ms, 0);
-
-        // Each plot-time span starts exactly `gap` after the previous one ends.
-        let spans: Vec<(i64, i64)> = st
-            .session
-            .sources
-            .iter()
-            .zip(st.loaded.iter())
-            .map(|(e, l)| (l.meta.t_min_ms + e.offset_ms, l.meta.t_max_ms + e.offset_ms))
-            .collect();
-        assert_eq!(spans[1].0, spans[0].1 + expected_gap, "b follows a with the gap");
-        assert_eq!(spans[2].0, spans[1].1 + expected_gap, "c follows b with the gap");
-
-        // The viewport now spans the whole stitched strip, so the joint is on screen.
-        let (lo, hi) = (spans[0].0, spans[2].1);
-        assert!(st.viewport.x_start_ms <= lo);
-        assert!(st.viewport.x_end_ms >= hi);
-
-        // Stitching a single source is a no-op, not a panic.
-        let solo = TempRoots::new("stitch-solo");
-        let mut solo_st = fresh_state(&solo);
-        let only = write_segment(&solo, "only.csv", T0_MS, 40, false, |i| i as f64);
-        solo_st
-            .ingest_with_options(ingest_opts(&only))
-            .expect("import only");
-        assert_eq!(solo_st.stitch_sources_end_to_end(), 0);
-    }
-
-    /// Requirement 1: the same normalized column across sources must adopt the baseline's
-    /// colour and a solid stroke, otherwise the stitched strip changes colour at the joint.
-    #[test]
-    fn stitch_unifies_colour_and_stroke_of_same_named_columns() {
-        let roots = TempRoots::new("stitch-style");
-        let mut st = fresh_state(&roots);
-
-        let a = write_segment(&roots, "a.csv", T0_MS, 60, false, |i| i as f64);
-        st.ingest_with_options(ingest_opts(&a)).expect("import a");
-        let b = write_segment(&roots, "b.csv", T0_MS + 300_000, 60, false, |i| i as f64);
-        st.ingest_with_options(ingest_opts(&b)).expect("import b");
-        // A third recording spells the same quantity differently: `Ramp (mA)` must still be
-        // recognised as the baseline's `Ramp` via its normalized key.
-        let alias = roots.dir.join("alias.csv");
-        let mut body = String::from("Time,Ramp (mA)\n");
-        for i in 0..60 {
-            body.push_str(&format!("{},{}\n", T0_MS + 600_000 + (i as i64) * 1000, i as f64));
-        }
-        std::fs::write(&alias, body).expect("write aliased csv");
-        st.ingest_with_options(ingest_opts(&alias))
-            .expect("import aliased header");
-
-        let (a_col, b_col) = (
-            st.session.sources[0]
-                .visible_columns
-                .keys()
-                .next()
-                .cloned()
-                .expect("a column"),
-            st.session.sources[1]
-                .visible_columns
-                .keys()
-                .next()
-                .cloned()
-                .expect("b column"),
-        );
-        assert_eq!(a_col, b_col, "the fixtures share one column name");
-        st.session.sources[0].visible_columns.get_mut(&a_col).unwrap().color_hex = "#123456".into();
-        {
-            let cfg = st.session.sources[1]
-                .visible_columns
-                .get_mut(&b_col)
-                .unwrap();
-            cfg.color_hex = "#ABCDEF".into();
-            cfg.dashed = true;
-        }
-
-        // The third source's differently-spelled column starts out "wrong" too.
-        let alias_col = st.session.sources[2]
+        // Target source 0 carries one cleaning rule; it must end up running on BOTH segments.
+        let col = st.session.sources[0]
             .visible_columns
             .keys()
             .next()
             .cloned()
-            .expect("alias column");
-        st.session.sources[2]
-            .visible_columns
-            .get_mut(&alias_col)
-            .unwrap()
-            .color_hex = "#00FF00".into();
+            .expect("imported column");
+        st.session.sources[0].cleaning = CleaningPipeline {
+            steps: vec![step(
+                "bounds",
+                CleaningOp::BoundsFilter {
+                    column: col.clone(),
+                    min: Some(0.0),
+                    max: Some(1_000.0),
+                    action: BoundsAction::SetNull,
+                },
+            )],
+        };
+        st.reapply_cleaning(0).expect("apply cleaning to the target first");
 
-        let recoloured = st.sync_matching_column_styles();
-        assert_eq!(recoloured, 2, "both duplicated columns are retuned");
-        for idx in [1usize, 2] {
-            let col = st.session.sources[idx]
-                .visible_columns
-                .keys()
-                .next()
-                .cloned()
-                .expect("column");
-            let cfg = st.session.sources[idx]
-                .visible_columns
-                .get(&col)
-                .expect("column cfg");
-            assert_eq!(cfg.color_hex, "#123456", "source {idx} takes the baseline colour");
-            assert!(!cfg.dashed, "matching series are drawn solid");
+        let gap_before = st.segment_gap_ms();
+        let merged = st.merge_source_into_segments(0, 1).expect("merge b into a");
+        assert_eq!(merged.moved_segments, 1, "one recording was folded in");
+        assert_eq!(merged.total_segments, 2, "the surviving source reports two segments");
+        assert_eq!(
+            merged.aligned_columns, 1,
+            "the shared `Ramp` parameter is the one that aligned"
+        );
+        assert_eq!(merged.source_id, st.session.sources[0].source_id);
+
+        assert_eq!(st.session.sources.len(), 1, "the donor source is gone");
+        assert_eq!(st.session.sources[0].segments.len(), 2, "one source, two segments");
+        assert_eq!(st.loaded[0].segments.len(), 2, "runtime segments stay index-aligned");
+
+        // Raw Parquet files are still two independent files, both readable.
+        let seg0_raw = st.loaded[0].segments[0].meta.raw_parquet_path.clone();
+        let seg1_raw = st.loaded[0].segments[1].meta.raw_parquet_path.clone();
+        assert_ne!(seg0_raw, seg1_raw, "the recordings are never merged into one file");
+        assert!(seg0_raw.exists() && seg1_raw.exists(), "both raw Parquets survive");
+
+        // Segments are ordered chronologically and laid `gap` apart on the display clock.
+        let segs = &st.session.sources[0].segments;
+        assert!(segs[0].raw_t_start_ms < segs[1].raw_t_start_ms, "a then b");
+        assert_eq!(segs[0].display_offset_ms, 0, "earliest segment anchors the strip");
+        assert_eq!(
+            segs[1].raw_t_start_ms + segs[1].display_offset_ms,
+            segs[0].raw_t_end_ms + gap_before,
+            "b starts exactly one gap after a ends"
+        );
+
+        // Every parameter of the folded recording maps onto the target's canonical column id.
+        assert_eq!(
+            st.loaded[0].segments[1].column_for(&col),
+            "Ramp",
+            "the second recording is read through the target's column id"
+        );
+
+        // Cleaning ran on both segments, not just the first one.
+        for (idx, seg) in st.loaded[0].segments.iter().enumerate() {
+            assert_ne!(
+                seg.active_parquet, seg.meta.raw_parquet_path,
+                "segment {idx} must read a cleaned copy"
+            );
+            assert!(seg.active_parquet.exists(), "segment {idx} cleaned Parquet exists");
         }
 
-        // Already-matching styles are not touched again.
-        assert_eq!(st.sync_matching_column_styles(), 0);
+        // A single logical source has no X2 alignment track left.
+        assert!(st.session.x2_active_source.is_none());
+        assert_eq!(st.session.sources[0].offset_ms, 0);
+    }
+
+    /// A donor whose parameters share no normalized name with the target must be refused,
+    /// and must still be there afterwards (no half-merged state).
+    #[test]
+    fn merge_without_aligned_columns_keeps_both_sources() {
+        let roots = TempRoots::new("merge-mismatch");
+        let mut st = fresh_state(&roots);
+
+        let a = write_segment(&roots, "a.csv", T0_MS, 60, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&a)).expect("import a");
+
+        let foreign = roots.dir.join("foreign.csv");
+        let mut body = String::from("Time,Other\n");
+        for i in 0..60 {
+            body.push_str(&format!("{},{}\n", T0_MS + (i as i64) * 1000, i as f64));
+        }
+        std::fs::write(&foreign, body).expect("write foreign csv");
+        st.ingest_with_options(ingest_opts(&foreign))
+            .expect("import foreign");
+        assert_eq!(st.session.sources.len(), 2);
+
+        let err = st
+            .merge_source_into_segments(0, 1)
+            .expect_err("no shared parameter");
+        assert!(err.to_string().contains("没有可对齐的同名参数列"), "{err}");
+        assert_eq!(st.session.sources.len(), 2, "the donor is NOT removed");
+        assert_eq!(st.loaded[1].segments.len(), 1, "donor keeps its recording");
+        assert_eq!(st.session.sources[0].segments.len(), 1, "target is untouched");
+    }
+
+    /// Requirement: the import dialog itself can send the picked file straight into an existing
+    /// source, so "import two files" is one click away from "one source, two segments".
+    #[test]
+    fn import_modal_can_splice_into_an_existing_source() {
+        let roots = TempRoots::new("modal-splice");
+        let mut st = fresh_state(&roots);
+
+        let a = write_segment(&roots, "a.csv", T0_MS, 100, false, |i| i as f64);
+        st.ingest_with_options(ingest_opts(&a)).expect("import a");
+        assert_eq!(st.session.sources.len(), 1);
+
+        let b = write_segment(&roots, "b.csv", T0_MS + 400_000, 100, false, |i| i as f64);
+        st.open_import_preview(&b, None);
+        {
+            let modal = st.import_modal.as_mut().expect("preview modal opens");
+            modal.intent = ImportIntent::SpliceTo(0);
+            // The dialog's own choices are what gets ingested.
+            modal.header_row = 0;
+            modal.time_col = 0;
+        }
+        st.confirm_import_modal().expect("confirm splice import");
+
+        assert_eq!(st.session.sources.len(), 1, "no second source was created");
+        assert_eq!(st.session.sources[0].segments.len(), 2, "it became a second segment");
+        assert_eq!(st.loaded[0].segments.len(), 2);
+        assert_eq!(
+            st.loaded[0].segments[1].column_for("Ramp"),
+            "Ramp",
+            "the dialog import was aligned onto the existing column ids"
+        );
     }
 
     fn window_ms(start: i64, end: i64) -> TimeWindow {

@@ -118,6 +118,12 @@ enum CtlAction {
         #[arg(long)]
         time_col: Option<usize>,
     },
+    /// Fold one source's recordings into another as extra segments and drop the donor
+    /// (same device across days). Indices are positions in `get-session`'s `sources[]`.
+    MergeSources {
+        target_idx: usize,
+        donor_idx: usize,
+    },
     /// Apply a non-destructive cleaning pipeline (JSON body of `CleaningPipeline`).
     ApplyCleaning {
         source_id: String,
@@ -330,6 +336,13 @@ async fn main() -> Result<()> {
                         },
                     }
                 }
+                CtlAction::MergeSources {
+                    target_idx,
+                    donor_idx,
+                } => IpcCommand::MergeSources {
+                    target_idx,
+                    donor_idx,
+                },
                 CtlAction::ApplyCleaning { source_id, json } => IpcCommand::ApplyCleaning {
                     source_id: SourceId::new(source_id),
                     pipeline: serde_json::from_str(&json)

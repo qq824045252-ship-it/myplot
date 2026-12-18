@@ -43,6 +43,12 @@ pub enum IpcCommand {
         source_id: SourceId,
         options: IngestOptions,
     },
+    /// Fold the recordings of `donor_idx` into `target_idx` as extra segments and drop the
+    /// donor source (same device across days). Indices are positions in `sources[]`.
+    MergeSources {
+        target_idx: usize,
+        donor_idx: usize,
+    },
     SetOffset {
         source_id: SourceId,
         offset_ms: i64,
@@ -152,6 +158,14 @@ pub enum IpcEvent {
     SourceImported {
         meta: SourceMeta,
         cache_hit: bool,
+    },
+    /// One source was folded into another: `segments` is the surviving source's segment
+    /// count, `aligned_columns` how many parameters matched by normalized name.
+    SourcesMerged {
+        source_id: SourceId,
+        segments: usize,
+        aligned_columns: usize,
+        moved_segments: usize,
     },
     CleaningApplied {
         source_id: SourceId,

@@ -50,6 +50,13 @@ myplot-cli ctl run-calc --json '{"calc_type":"stability","series_list":[{"kind":
 
 # 6. Export
 myplot-cli ctl export-csv <source_id> /tmp/cleaned.csv
+
+# 7. Fold a second recording of the SAME device into one logical source (extra segment).
+#    <target_idx>/<donor_idx> are positions in `get-session`'s sources[]; the donor
+#    source disappears afterwards and every recording keeps its own raw file.
+myplot-cli ctl merge-sources 0 1
+# {"id":"cli","ok":true,"event":{"event":"sources_merged","source_id":"src_…",
+#  "segments":2,"aligned_columns":4,"moved_segments":1}}
 ```
 
 `myplot-cli ctl raw --json '<IpcCommand>'` (or `--file`, or stdin) is the escape hatch:
@@ -163,6 +170,12 @@ A cleaning pipeline (non-destructive, applied in order):
 * All times in IPC and JSON are **display-clock epoch milliseconds**, i.e. raw time plus
   `segment.display_offset_ms` plus `source.offset_ms`. `query-series` speaks this clock,
   and `get-session` reports each source's `offset_ms` and each segment's offsets.
+* `IpcCommand::AttachSegment` (the import dialog's 「拼接为分段」, `myplot-cli ctl raw` only)
+  adds ONE recording to a source; `merge-sources` (the dock's 「合并为分段」) folds a whole
+  source into another one. Both keep every recording as its own raw file and align columns by
+  normalized parameter name. After `merge-sources` the target's cleaning pipeline is what runs
+  on all segments — the donor's steps are dropped — and `sources[]` indices shift, so re-run
+  `get-session` before any further index-based call.
 * One source may hold several recording **segments** (separate raw Parquet files, never
   merged). `get-session` lists them as `segments[]` with their own `raw_t_start_ms`,
   `segment_id` and `display_offset_ms`. Curves break at the seam: a spliced series carries

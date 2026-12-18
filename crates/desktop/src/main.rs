@@ -153,6 +153,24 @@ fn handle_ipc_request(state: &Arc<Mutex<WorkbenchState>>, req: IpcRequest) -> Ip
                 None => IpcResponse::err(id, format!("unknown source_id: {}", source_id.0)),
             }
         }
+        IpcCommand::MergeSources {
+            target_idx,
+            donor_idx,
+        } => {
+            let mut st = state.lock().unwrap();
+            match st.merge_source_into_segments(target_idx, donor_idx) {
+                Ok(out) => IpcResponse::ok(
+                    id,
+                    IpcEvent::SourcesMerged {
+                        source_id: out.source_id,
+                        segments: out.total_segments,
+                        aligned_columns: out.aligned_columns,
+                        moved_segments: out.moved_segments,
+                    },
+                ),
+                Err(e) => IpcResponse::err(id, e.to_string()),
+            }
+        }
         IpcCommand::ImportSource { options } => {
             let mut st = state.lock().unwrap();
             match st.ingest_with_options(options) {
